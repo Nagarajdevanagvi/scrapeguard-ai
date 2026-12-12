@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scrapeguard"
+version = "0.1.0"
+description = "Send scraper results to ScrapeGuard AI: one data-quality checkpoint for every scraper."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Nagaraj Totappa Devanagavi" }]
+keywords = ["web scraping", "data quality", "monitoring", "scrapy", "playwright"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Framework :: Scrapy",
+  "Topic :: Internet :: WWW/HTTP",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []  # standard library only, so it installs next to any scraper
+
+[project.urls]
+Homepage = "https://github.com/Nagarajdevanagvi/scrapeguard-ai"
+Source = "https://github.com/Nagarajdevanagvi/scrapeguard-ai/tree/main/sdk/python"
+
+[tool.setuptools.packages.find]
+where = ["src"]

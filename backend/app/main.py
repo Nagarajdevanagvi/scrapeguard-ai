@@ -11,6 +11,8 @@ import asyncio
 import json
 import logging
 import os
+import re
+import secrets
 import sqlite3
 import subprocess
 import uuid
@@ -20,8 +22,12 @@ from pathlib import Path
 from collections.abc import AsyncIterator
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+import urllib.parse
+import urllib.request
+
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, HttpUrl
 
 from backend.app import notify
@@ -126,9 +132,23 @@ class SourceCreate(BaseModel):
     alert_threshold: int = Field(default=80, ge=1, le=100)
 
 
+TOOL_PATTERN = r"^[a-z0-9][a-z0-9_.-]{0,39}$"
+
+
 class IngestPayload(BaseModel):
     records: list[dict[str, Any]]
     raw_payload: Any | None = None
+    tool: str | None = Field(default=None, pattern=TOOL_PATTERN, description="Which scraper produced the data, e.g. scrapy, playwright, apify")
+
+
+class ReportPayload(BaseModel):
+    """Results from any scraper, identified by source name. The source is created on first use."""
+    source: str = Field(min_length=2, max_length=100)
+    records: list[dict[str, Any]]
+    tool: str | None = Field(default=None, pattern=TOOL_PATTERN)
+    target_url: HttpUrl | None = None
+    required_fields: list[str] | None = None
+    min_records: int | None = Field(default=None, ge=1, le=100000)
 
 
 class BrightDataCommand(BaseModel):
@@ -271,6 +291,24 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="ScrapeGuard AI API", version="0.1.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000"], allow_methods=["*"], allow_headers=["*"])
 
+API_KEY_HEADER = "X-ScrapeGuard-Key"
+READ_ONLY_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+@app.middleware("http")
+async def require_api_key(request: Request, call_next: Any) -> Any:
+    """When SCRAPEGUARD_API_KEY is set, every request that changes data must send it.
+
+    Reads stay open so the dashboard keeps working. Without the env var (local
+    development, the demo) nothing is required.
+    """
+    expected = os.getenv("SCRAPEGUARD_API_KEY", "").strip()
+    if expected and request.method not in READ_ONLY_METHODS and request.url.path.startswith("/api/"):
+        given = request.headers.get(API_KEY_HEADER, "")
+        if not secrets.compare_digest(given.encode(), expected.encode()):
+            return JSONResponse({"detail": f"Missing or wrong {API_KEY_HEADER} header"}, status_code=401)
+    return await call_next(request)
+
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
@@ -297,6 +335,30 @@ def list_sources() -> list[dict[str, Any]]:
     return [{**row_dict(row), "required_fields": json.loads(row["required_fields"])} for row in rows]
 
 
+def find_or_create_source(name: str, target_url: str | None, required_fields: list[str] | None, min_records: int | None) -> tuple[str, bool]:
+    with db() as connection:
+        row = connection.execute("SELECT id FROM sources WHERE name = ? ORDER BY created_at LIMIT 1", (name,)).fetchone()
+    if row:
+        return row["id"], False
+    created = create_source(SourceCreate(
+        name=name,
+        target_url=target_url or "https://unknown.invalid/",
+        required_fields=required_fields or DEFAULT_REQUIRED_FIELDS.copy(),
+        min_records=min_records or 3,
+    ))
+    return created["id"], True
+
+
+@app.post("/api/ingest", status_code=201)
+def report(payload: ReportPayload) -> dict[str, Any]:
+    """Scraper-agnostic entry point: any scraper can send results by source name."""
+    source_id, created = find_or_create_source(
+        payload.source, str(payload.target_url) if payload.target_url else None, payload.required_fields, payload.min_records
+    )
+    result = ingest(source_id, IngestPayload(records=payload.records, tool=payload.tool))
+    return {"source_id": source_id, "source_created": created, **result}
+
+
 @app.post("/api/sources/{source_id}/ingest", status_code=201)
 def ingest(source_id: str, payload: IngestPayload) -> dict[str, Any]:
     source = source_or_404(source_id)
@@ -310,6 +372,7 @@ def ingest(source_id: str, payload: IngestPayload) -> dict[str, Any]:
     rule_issues = list(contract["issues"])
     contract["drift"] = drift
     contract["baseline_runs"] = len(baseline_rows)
+    contract["tool"] = payload.tool
     contract["issues"] = rule_issues + drift
     contract["passed"] = not contract["issues"]
     run_id = f"run_{uuid.uuid4().hex[:12]}"
@@ -397,7 +460,7 @@ def collect(source: sqlite3.Row, target_url: HttpUrl | str | None = None) -> dic
     if result.returncode:
         raise HTTPException(502, f"Bright Data run failed: {result.stderr.strip() or result.stdout.strip()}")
     records = parse_bright_data_json(result.stdout)
-    return ingest(source_id, IngestPayload(records=records, raw_payload=records))
+    return ingest(source_id, IngestPayload(records=records, raw_payload=records, tool="brightdata"))
 
 
 def today_start() -> str:
@@ -474,15 +537,22 @@ def source_history(connection: sqlite3.Connection, source_id: str) -> list[sqlit
     ).fetchall()
 
 
+TOOL_LABELS = {"brightdata": "Bright Data Scraper Studio", "scrapy": "Scrapy", "playwright": "Playwright", "apify": "Apify", "python": "Python"}
+
+
 def source_to_scraper(source: sqlite3.Row, history: list[sqlite3.Row]) -> dict[str, Any]:
     target_domain = source["target_url"].split("/")[2] if "://" in source["target_url"] else source["target_url"]
+    if target_domain == "unknown.invalid":
+        target_domain = "not set"
     latest = history[0] if history else None
     validation = json.loads(latest["validation"]) if latest else {"field_quality": {}}
+    tool = validation.get("tool") or ("brightdata" if source["collector_id"] else None)
+    tool_label = TOOL_LABELS.get(tool, tool) if tool else "Custom scraper"
     success_rate = round(100 * sum(run["status"] == "healthy" for run in history) / len(history), 1) if history else 0
     return {
         "id": source["id"], "name": source["name"], "targetDomain": target_domain, "collectorId": source["collector_id"] or "pending", "status": source["status"],
         "healthScore": latest["health_score"] if latest else 0, "lastRunTime": latest["completed_at"] if latest else source["updated_at"], "lastRunRecords": latest["record_count"] if latest else 0,
-        "avgLatencySeconds": 0, "successRate": success_rate, "proxyNetwork": "Bright Data Scraper Studio",
+        "avgLatencySeconds": 0, "successRate": success_rate, "proxyNetwork": tool_label,
         "totalJobsExtracted": sum(run["record_count"] for run in history), "schemaVersion": "v1",
         "fields": [{"field": field, "type": "string", "required": True, "expected": True, "actual": percentage > 0, "sampleValue": "Validated" if percentage else "Missing", "matchRate": percentage} for field, percentage in validation.get("field_quality", {}).items()],
         # Oldest first so charts read left-to-right in time order.
@@ -738,3 +808,55 @@ async def scheduler_loop() -> None:
         except Exception:
             log.exception("Scheduler tick failed")
         await asyncio.sleep(SCHEDULER_POLL_SECONDS)
+
+
+# --- Apify integration ----------------------------------------------------
+# In Apify Console > Actor (or task) > Integrations > Webhook:
+#   URL:     https://<your-scrapeguard>/api/integrations/apify?source=<source name>
+#   Events:  ACTOR.RUN.SUCCEEDED (plus FAILED / TIMED_OUT / ABORTED for failure alerts)
+#   Headers template: {"X-ScrapeGuard-Key": "<SCRAPEGUARD_API_KEY>"}
+# Apify does not sign webhooks, so set SCRAPEGUARD_API_KEY before exposing this.
+# ScrapeGuard then downloads the run's dataset with APIFY_TOKEN.
+
+APIFY_API = "https://api.apify.com/v2"
+APIFY_MAX_ITEMS = 50_000
+APIFY_ID_PATTERN = re.compile(r"^[A-Za-z0-9]{5,40}$")
+APIFY_FAILURE_EVENTS = {"ACTOR.RUN.FAILED", "ACTOR.RUN.TIMED_OUT", "ACTOR.RUN.ABORTED"}
+
+
+def fetch_apify_items(dataset_id: str, token: str) -> list[dict[str, Any]]:
+    url = f"{APIFY_API}/datasets/{dataset_id}/items?" + urllib.parse.urlencode({"clean": "true", "format": "json", "limit": APIFY_MAX_ITEMS})
+    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "User-Agent": "ScrapeGuard-AI"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        items = json.loads(response.read())
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise ValueError("Apify dataset did not return a list of objects")
+    return items
+
+
+@app.post("/api/integrations/apify")
+def apify_webhook(source: str, event: dict[str, Any]) -> dict[str, Any]:
+    event_type = event.get("eventType", "")
+    run = event.get("resource") or {}
+    source_id, created = find_or_create_source(source, None, None, None)
+
+    if event_type in APIFY_FAILURE_EVENTS:
+        notify.notify(f"⚠️ ScrapeGuard: Apify run {run.get('id', '?')} for {source} ended as {event_type.rsplit('.', 1)[-1]}.")
+        return {"source_id": source_id, "status": "apify_run_failed", "event": event_type}
+    if event_type == "TEST":  # Apify's "Test" button in the webhook settings
+        return {"source_id": source_id, "status": "test_received", "event": event_type}
+    if event_type != "ACTOR.RUN.SUCCEEDED":
+        return {"source_id": source_id, "status": "ignored", "event": event_type}
+
+    dataset_id = str(run.get("defaultDatasetId") or "")
+    if not APIFY_ID_PATTERN.match(dataset_id):
+        raise HTTPException(422, "Webhook payload has no valid resource.defaultDatasetId; keep {{resource}} in the payload template")
+    token = os.getenv("APIFY_TOKEN", "").strip()
+    if not token:
+        raise HTTPException(409, "Set APIFY_TOKEN so ScrapeGuard can download the run's dataset")
+    try:
+        items = fetch_apify_items(dataset_id, token)
+    except Exception as exc:
+        raise HTTPException(502, f"Could not download Apify dataset {dataset_id}: {exc.__class__.__name__}") from exc
+    result = ingest(source_id, IngestPayload(records=items, tool="apify"))
+    return {"source_id": source_id, "source_created": created, "apify_run_id": run.get("id"), **result}

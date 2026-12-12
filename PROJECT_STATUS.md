@@ -116,13 +116,35 @@ it's a CLI/network flakiness issue, not a sign anything is broken.
 - Verified end to end against a live server with a fake webhook receiver and
   a fake Bright Data CLI. 19 new tests (64 total).
 
+## Weeks 3–4: works with any scraper (2026-12-12)
+
+- `POST /api/ingest`: any scraper sends results by source **name**; the source
+  is created on first use. Each run records which tool produced it (shown on
+  the dashboard instead of the hardcoded "Bright Data Scraper Studio").
+- Python SDK `scrapeguard` (`sdk/python`, standard library only, name free on
+  PyPI): `report()` for any Python scraper, and `ScrapeGuardPipeline` for
+  Scrapy (settings only). Never crashes the scraper if ScrapeGuard is down.
+- Apify: `POST /api/integrations/apify?source=...` handles run webhooks,
+  downloads the dataset with `APIFY_TOKEN`, alerts on failed/timed-out runs.
+- `SCRAPEGUARD_API_KEY`: when set, every data-changing request needs the
+  `X-ScrapeGuard-Key` header; reads stay open for the dashboard.
+- Proof: `examples/integrations/` demo job board + real Scrapy 2.20 spider.
+  Scrapy reports the "redesigned" crawl as finished with 24 items; ScrapeGuard
+  flags company 0% and salary drift, alerts, and resolves on the next good
+  crawl. This also surfaced (and fixed) Scrapy 2.20 calling pipelines
+  without the spider argument.
+- 94 tests (SDK tests run against the real app in-process); CI also builds
+  the SDK wheel.
+
 ## Not yet complete
 
 - **Real post-heal verification run.** Re-run collector `c_mt5vcktj27revhtp8n`
   after the approved heal and save it as the passing example, replacing the
   filtered subset. Highest-value open item.
 - Dashboard UI for schedules and alert settings (API only so far).
-- Scraper-agnostic SDK/webhook ingestion, PostgreSQL, auth,
-  multi-tenancy — see the roadmap (Weeks 3–8).
+- Publish the SDK to PyPI (needs a PyPI account; package builds in CI).
+- AI-suggested selector fixes for non-Bright-Data scrapers (heal currently
+  works only for Bright Data collectors).
+- PostgreSQL, user accounts, multi-tenancy, hosted deployment (Weeks 7–8).
 - Self-Healing Center page is still a scripted simulator, not wired to live
   incidents.

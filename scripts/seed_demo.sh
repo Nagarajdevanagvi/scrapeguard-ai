@@ -25,6 +25,8 @@
 set -euo pipefail
 
 API="${SCRAPEGUARD_API_URL:-http://localhost:8000}"
+# Sent with every write; harmless when the server doesn't require a key.
+KEY_HEADER="X-ScrapeGuard-Key: ${SCRAPEGUARD_API_KEY:-}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 pause() {
@@ -74,7 +76,7 @@ print(match['id'] if match else '')
   fi
 
   local created
-  created=$(curl -sS -X POST "$API/api/sources" -H 'Content-Type: application/json' --data @"$ROOT/examples/cutshort-source.json")
+  created=$(curl -sS -X POST "$API/api/sources" -H 'Content-Type: application/json' -H "$KEY_HEADER" --data @"$ROOT/examples/cutshort-source.json")
   python3 -c "import json,sys;print(json.load(sys.stdin)['id'])" <<< "$created"
 }
 
@@ -89,7 +91,7 @@ pause "Open http://localhost:3000 (Dashboard). It should be empty or healthy so 
 echo
 echo "=== Step 1: ingesting the first real Bright Data run (271 real job records) ==="
 wrap_records "$ROOT/examples/cutshort-live-run.json" > /tmp/scrapeguard-run1.json
-curl -sS -X POST "$API/api/sources/$SOURCE_ID/ingest" -H 'Content-Type: application/json' \
+curl -sS -X POST "$API/api/sources/$SOURCE_ID/ingest" -H 'Content-Type: application/json' -H "$KEY_HEADER" \
   --data @/tmp/scrapeguard-run1.json | python3 -m json.tool
 
 pause "Open http://localhost:3000/incidents — an incident should now be open (company field completeness below contract threshold). Click it to show the root cause and affected fields."
@@ -97,7 +99,7 @@ pause "Open http://localhost:3000/incidents — an incident should now be open (
 echo
 echo "=== Step 2: ingesting a passing run (196-record clean subset of the real run; stand-in for the post-heal re-run) ==="
 wrap_records "$ROOT/examples/cutshort-healed-run.json" > /tmp/scrapeguard-run2.json
-curl -sS -X POST "$API/api/sources/$SOURCE_ID/ingest" -H 'Content-Type: application/json' \
+curl -sS -X POST "$API/api/sources/$SOURCE_ID/ingest" -H 'Content-Type: application/json' -H "$KEY_HEADER" \
   --data @/tmp/scrapeguard-run2.json | python3 -m json.tool
 
 pause "Refresh http://localhost:3000/incidents — the incident should now show RESOLVED with a detect -> recover timeline. Check http://localhost:3000/jobs to browse the real extracted job data."

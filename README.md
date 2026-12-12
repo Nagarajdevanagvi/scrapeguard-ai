@@ -2,7 +2,9 @@
 
 [![CI](https://github.com/Nagarajdevanagvi/scrapeguard-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/Nagarajdevanagvi/scrapeguard-ai/actions/workflows/ci.yml)
 
-**A self-healing monitoring layer for web-data scrapers.**
+**One data-quality checkpoint for all your scrapers**, whichever tool or
+provider they use: Bright Data, Apify, Scrapy, Playwright or plain Python. It
+catches wrong data, not just failed runs, and keeps a record of every fix.
 
 Built for the [WeMakeDevs × Bright Data "Into the Scrape-Verse" Hackathon](https://www.wemakedevs.org/hackathons/scrape-verse).
 
@@ -16,7 +18,7 @@ notices until a human eyeballs the data days later.
 
 ScrapeGuard AI sits between "the scraper ran" and "someone uses that data":
 
-1. **Watches** every collector run against a data contract (required fields,
+1. **Watches** every run from any scraper against a data contract (required fields,
    minimum record count, duplicate rate).
 2. **Detects** violations and opens an incident with a transparent, rule-based
    diagnosis (not an LLM guess) as soon as a run fails the contract.
@@ -104,6 +106,62 @@ seed script replays already-captured real output. The CLI is only needed if
 you want to trigger a fresh live run or heal yourself (see
 [`docs/BRIGHT_DATA_SETUP.md`](docs/BRIGHT_DATA_SETUP.md)).
 
+## Connect any scraper
+
+**Python scrapers (Requests, BeautifulSoup, Playwright, ...)** with the SDK in
+[`sdk/python`](sdk/python):
+
+```python
+from scrapeguard import report            # pip install ./sdk/python  (PyPI release coming)
+
+report("naukri-jobs", jobs, tool="playwright")   # jobs = your list of dicts
+```
+
+**Scrapy**, with no spider changes, in `settings.py`:
+
+```python
+ITEM_PIPELINES = {"scrapeguard.scrapy_pipeline.ScrapeGuardPipeline": 900}
+SCRAPEGUARD_URL = "http://localhost:8000"
+```
+
+**Apify:** in Apify Console, open your Actor or task > Integrations > add a
+webhook:
+- URL: `https://<your-scrapeguard>/api/integrations/apify?source=<source name>`
+- Events: `ACTOR.RUN.SUCCEEDED` (add `FAILED`, `TIMED_OUT`, `ABORTED` for failure alerts)
+- Headers template: `{"X-ScrapeGuard-Key": "<your SCRAPEGUARD_API_KEY>"}`
+
+Set `APIFY_TOKEN` on the ScrapeGuard server so it can download the run's dataset.
+
+**Anything else** (Node, Go, n8n, ...): `POST /api/ingest` with
+`{"source": "<name>", "tool": "<tool>", "records": [...]}`. A source is
+created the first time it reports.
+
+**Bright Data Scraper Studio** works as before: register the collector ID and
+use scheduled runs or `POST /api/sources/{id}/run`.
+
+### Try it in 2 minutes with a real Scrapy spider
+
+[`examples/integrations/`](examples/integrations) has a small demo job board
+and a normal Scrapy spider with ScrapeGuard switched on through settings. The
+demo site also has a "redesigned" page where one CSS class changed. Scrapy
+reports that crawl as a success; ScrapeGuard flags it:
+
+```
+ScrapeGuard: demo-jobs-board degraded: company completeness is 0.0% (minimum 90%).
+salary coverage dropped from a usual 100% to 0.0%.
+```
+
+Instructions are at the top of
+[`scrapy_jobs_spider.py`](examples/integrations/scrapy_jobs_spider.py).
+
+### Protecting the API
+
+Set `SCRAPEGUARD_API_KEY` on the server. Every request that changes data
+(sending results, creating sources, scheduling, healing) must then send it in
+the `X-ScrapeGuard-Key` header; the SDK reads it from `SCRAPEGUARD_API_KEY`.
+Read-only requests stay open, so the dashboard keeps working. Full user
+accounts are on the roadmap.
+
 ## Alerts and scheduled runs
 
 **Alerts.** Set `SCRAPEGUARD_SLACK_WEBHOOK_URL` and/or
@@ -133,7 +191,7 @@ the Bright Data CLI to be logged in on the machine running the backend.
 ## Running the tests
 
 ```bash
-.venv/bin/pip install -r backend/requirements-dev.txt
+.venv/bin/pip install -r backend/requirements-dev.txt -e sdk/python
 .venv/bin/python -m pytest
 ```
 
@@ -155,6 +213,8 @@ docs/BRIGHT_DATA_SETUP.md  Collector create/run/heal instructions + incident
                             history (why the collector ID changed mid-hackathon)
 docs/DEMO_SCRIPT.md     Narration script for the demo recording
 scripts/seed_demo.sh    Replays real evidence into a fresh local backend
+sdk/python/             `scrapeguard` Python SDK + Scrapy pipeline
+examples/integrations/  Demo job board + Scrapy spider reporting to ScrapeGuard
 backend/tests/          pytest suite
 .github/workflows/ci.yml  CI: backend tests + frontend typecheck/build
 ```
