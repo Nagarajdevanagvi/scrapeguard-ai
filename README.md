@@ -104,6 +104,32 @@ seed script replays already-captured real output. The CLI is only needed if
 you want to trigger a fresh live run or heal yourself (see
 [`docs/BRIGHT_DATA_SETUP.md`](docs/BRIGHT_DATA_SETUP.md)).
 
+## Alerts and scheduled runs
+
+**Alerts.** Set `SCRAPEGUARD_SLACK_WEBHOOK_URL` and/or
+`SCRAPEGUARD_DISCORD_WEBHOOK_URL` before starting the backend (see
+`.env.example`). ScrapeGuard posts a message when an incident opens, when it
+resolves, and when a scheduled run starts failing. While an incident is open,
+further failing runs are added to it instead of opening new incidents, so one
+outage means one alert. Check your setup with:
+
+```bash
+curl -X POST http://localhost:8000/api/notifications/test
+```
+
+**Scheduled runs.** Off by default for every source, because each run uses
+Bright Data credits. Turn it on per source (minimum 60 minutes, default 360):
+
+```bash
+curl -X PUT http://localhost:8000/api/sources/<source_id>/schedule \
+  -H 'Content-Type: application/json' -d '{"interval_minutes": 360}'
+curl http://localhost:8000/api/schedules            # status of every schedule
+curl -X DELETE http://localhost:8000/api/sources/<source_id>/schedule
+```
+
+The first run happens one interval after you turn it on. Scheduled runs need
+the Bright Data CLI to be logged in on the machine running the backend.
+
 ## Running the tests
 
 ```bash
@@ -136,8 +162,8 @@ backend/tests/          pytest suite
 ## Current scope
 
 This is a hackathon MVP, not the production build. Deliberately out of scope
-for now: PostgreSQL (SQLite is enough to prove the loop), auth,
-multi-tenancy, scheduling/queues, and notifications. Automated tests and CI
-were added after the hackathon. The plan is to keep
+for now: PostgreSQL (SQLite is enough to prove the loop), auth, and
+multi-tenancy. Tests, CI, drift detection, alerts and scheduled runs were
+added after the hackathon. The plan is to keep
 building this into a real product after the hackathon — see
 [`PROJECT_STATUS.md`](PROJECT_STATUS.md) for the detailed handoff notes.

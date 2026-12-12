@@ -17,6 +17,10 @@ EXAMPLES = REPO_ROOT / "examples"
 
 @pytest.fixture()
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    # Tests drive the scheduler by hand and must never send real alerts.
+    monkeypatch.setenv("SCRAPEGUARD_SCHEDULER", "off")
+    monkeypatch.delenv("SCRAPEGUARD_SLACK_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("SCRAPEGUARD_DISCORD_WEBHOOK_URL", raising=False)
     monkeypatch.setattr(main, "DATA_DIR", tmp_path)
     monkeypatch.setattr(main, "DB_PATH", tmp_path / "test.db")
     with TestClient(main.app) as test_client:  # runs the lifespan, which creates tables
@@ -54,3 +58,16 @@ def source_id(client: TestClient) -> str:
     )
     assert response.status_code == 201
     return response.json()["id"]
+
+
+@pytest.fixture()
+def sent_alerts(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, str]]]:
+    """Configure fake Slack and Discord webhooks and capture what would be posted."""
+    from backend.app import notify
+
+    posted: list[tuple[str, dict[str, str]]] = []
+    monkeypatch.setenv("SCRAPEGUARD_SLACK_WEBHOOK_URL", "https://hooks.slack.test/abc")
+    monkeypatch.setenv("SCRAPEGUARD_DISCORD_WEBHOOK_URL", "https://discord.test/api/webhooks/xyz")
+    monkeypatch.setattr(notify, "post_json", lambda url, payload: posted.append((url, payload)))
+    monkeypatch.setattr(notify, "run_in_background", lambda task: task())  # deliver synchronously
+    return posted

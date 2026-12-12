@@ -7,13 +7,15 @@ contract before downstream customers can consume it.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import sqlite3
 import subprocess
 import uuid
-from contextlib import asynccontextmanager, contextmanager
-from datetime import UTC, datetime
+from contextlib import asynccontextmanager, contextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from collections.abc import AsyncIterator
 from typing import Any
@@ -21,6 +23,10 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, HttpUrl
+
+from backend.app import notify
+
+log = logging.getLogger("scrapeguard")
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,6 +107,11 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS recovery_events (
               id TEXT PRIMARY KEY, incident_id TEXT NOT NULL, stage TEXT NOT NULL,
               message TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS schedules (
+              source_id TEXT PRIMARY KEY, interval_minutes INTEGER NOT NULL, next_run_at TEXT NOT NULL,
+              last_run_at TEXT, last_status TEXT, last_error TEXT,
+              FOREIGN KEY(source_id) REFERENCES sources(id)
             );
             """
         )
@@ -247,7 +258,14 @@ def row_dict(row: sqlite3.Row) -> dict[str, Any]:
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     init_db()
+    task = None
+    if os.getenv("SCRAPEGUARD_SCHEDULER", "on").lower() != "off":
+        task = asyncio.create_task(scheduler_loop())
     yield
+    if task:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 app = FastAPI(title="ScrapeGuard AI API", version="0.1.0", lifespan=lifespan)
@@ -305,21 +323,40 @@ def ingest(source_id: str, payload: IngestPayload) -> dict[str, Any]:
         connection.execute("UPDATE sources SET status = ?, updated_at = ? WHERE id = ?", (status, completed_at, source_id))
         incident = None
         resolved_incidents: list[str] = []
-        if not contract["passed"]:
+        alerts: list[str] = []
+        already_open = connection.execute(
+            "SELECT id, severity FROM incidents WHERE source_id = ? AND status IN ('open', 'healing') ORDER BY created_at DESC LIMIT 1", (source_id,)
+        ).fetchone()
+        if not contract["passed"] and already_open:
+            # The source is still broken: add this run to the open incident instead of
+            # opening (and alerting on) a new one every time a scheduled run fails.
+            diagnosis = " ".join(contract["issues"])
+            connection.execute(
+                "INSERT INTO recovery_events VALUES (?, ?, 'detect', ?, ?)",
+                (f"evt_{uuid.uuid4().hex[:10]}", already_open["id"], f"Run {run_id} still failing: {diagnosis}", completed_at),
+            )
+            incident = {"id": already_open["id"], "severity": already_open["severity"], "diagnosis": diagnosis, "ongoing": True}
+        elif not contract["passed"]:
             incident_id = f"inc_{uuid.uuid4().hex[:10]}"
             diagnosis = " ".join(contract["issues"])
             severity = "critical" if contract["health_score"] < source["alert_threshold"] else "warning"
+            title = "Data contract violation detected" if rule_issues else "Unusual change from recent runs"
             connection.execute(
                 "INSERT INTO incidents VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, NULL, ?, NULL)",
-                (incident_id, source_id, run_id, severity, "Data contract violation detected" if rule_issues else "Unusual change from recent runs", diagnosis, previous["health_score"] if previous else None, contract["health_score"], completed_at),
+                (incident_id, source_id, run_id, severity, title, diagnosis, previous["health_score"] if previous else None, contract["health_score"], completed_at),
             )
             connection.execute("INSERT INTO recovery_events VALUES (?, ?, 'detect', ?, ?)", (f"evt_{uuid.uuid4().hex[:10]}", incident_id, diagnosis, completed_at))
-            incident = {"id": incident_id, "severity": severity, "diagnosis": diagnosis}
+            incident = {"id": incident_id, "severity": severity, "diagnosis": diagnosis, "ongoing": False}
+            icon = "🔴" if severity == "critical" else "🟠"
+            alerts.append(
+                f"{icon} ScrapeGuard {severity} incident on {source['name']}: {title}\n"
+                f"{diagnosis}\nRun {run_id}: {contract['record_count']} records, health {contract['health_score']}."
+            )
         else:
             # A healthy run closes the loop: any incident still open/healing for this
             # source is the one this run just proved recovered from.
             open_incidents = connection.execute(
-                "SELECT id FROM incidents WHERE source_id = ? AND status IN ('open', 'healing')", (source_id,)
+                "SELECT id, created_at FROM incidents WHERE source_id = ? AND status IN ('open', 'healing')", (source_id,)
             ).fetchall()
             for row in open_incidents:
                 connection.execute(
@@ -331,16 +368,27 @@ def ingest(source_id: str, payload: IngestPayload) -> dict[str, Any]:
                     (f"evt_{uuid.uuid4().hex[:10]}", row["id"], f"Run {run_id} passed the data contract (health {contract['health_score']}). Incident resolved.", completed_at),
                 )
                 resolved_incidents.append(row["id"])
+                alerts.append(
+                    f"✅ ScrapeGuard incident resolved on {source['name']}: run {run_id} passed "
+                    f"(health {contract['health_score']}) after {round(minutes_between(row['created_at'], completed_at), 1)} min."
+                )
+    for message in alerts:
+        notify.notify(message)
     return {"run_id": run_id, "status": status, "validation": {key: value for key, value in contract.items() if key != "normalized"}, "incident": incident, "resolved_incidents": resolved_incidents}
 
 
 @app.post("/api/sources/{source_id}/run", status_code=201)
 def run_collector(source_id: str, payload: BrightDataCommand) -> dict[str, Any]:
     """Run the configured collector through the authenticated Bright Data CLI, then ingest it."""
-    source = source_or_404(source_id)
+    return collect(source_or_404(source_id), payload.target_url)
+
+
+def collect(source: sqlite3.Row, target_url: HttpUrl | str | None = None) -> dict[str, Any]:
+    """Run a source's Bright Data collector via the CLI and ingest the result."""
+    source_id = source["id"]
     if not source["collector_id"]:
         raise HTTPException(409, "This source has no Bright Data Collector ID yet")
-    target_url = str(payload.target_url or source["target_url"])
+    target_url = str(target_url or source["target_url"])
     command = ["npx", "-p", "@brightdata/cli", "bdata", "scraper", "run", source["collector_id"], target_url, "--pretty"]
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=300)
@@ -586,3 +634,107 @@ def heal(incident_id: str, payload: BrightDataCommand) -> dict[str, Any]:
     if result.returncode:
         raise HTTPException(502, f"Bright Data heal command failed: {message}")
     return {"incident_id": incident_id, "collector_id": incident["collector_id"], "status": "healing", "output": message}
+
+
+# --- Alerts ---------------------------------------------------------------
+
+
+@app.post("/api/notifications/test")
+def test_notifications() -> dict[str, Any]:
+    """Send a test message to every configured alert channel."""
+    if not notify.configured_channels():
+        raise HTTPException(409, "No alert channels configured. Set SCRAPEGUARD_SLACK_WEBHOOK_URL and/or SCRAPEGUARD_DISCORD_WEBHOOK_URL.")
+    return {"results": notify.deliver("👋 ScrapeGuard test alert: notifications are working.")}
+
+
+# --- Scheduled runs -------------------------------------------------------
+# Off by default for every source, because each run uses Bright Data credits.
+
+SCHEDULER_POLL_SECONDS = int(os.getenv("SCRAPEGUARD_SCHEDULER_POLL_SECONDS", "60"))
+MIN_INTERVAL_MINUTES = 60
+SUGGESTED_INTERVAL_MINUTES = 360  # every 6 hours
+
+
+class ScheduleUpdate(BaseModel):
+    interval_minutes: int = Field(default=SUGGESTED_INTERVAL_MINUTES, ge=MIN_INTERVAL_MINUTES, le=7 * 24 * 60)
+
+
+def schedule_view(row: sqlite3.Row) -> dict[str, Any]:
+    return {key: row[key] for key in ("source_id", "interval_minutes", "next_run_at", "last_run_at", "last_status", "last_error")}
+
+
+@app.put("/api/sources/{source_id}/schedule")
+def set_schedule(source_id: str, payload: ScheduleUpdate) -> dict[str, Any]:
+    """Run this source's collector every `interval_minutes`. The first run is one interval from now."""
+    source = source_or_404(source_id)
+    if not source["collector_id"]:
+        raise HTTPException(409, "Only sources with a Bright Data Collector ID can be scheduled")
+    next_run_at = (datetime.now(UTC) + timedelta(minutes=payload.interval_minutes)).isoformat()
+    with db() as connection:
+        connection.execute(
+            "INSERT INTO schedules (source_id, interval_minutes, next_run_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(source_id) DO UPDATE SET interval_minutes = excluded.interval_minutes, next_run_at = excluded.next_run_at",
+            (source_id, payload.interval_minutes, next_run_at),
+        )
+        row = connection.execute("SELECT * FROM schedules WHERE source_id = ?", (source_id,)).fetchone()
+    return schedule_view(row)
+
+
+@app.delete("/api/sources/{source_id}/schedule", status_code=204)
+def clear_schedule(source_id: str) -> None:
+    source_or_404(source_id)
+    with db() as connection:
+        connection.execute("DELETE FROM schedules WHERE source_id = ?", (source_id,))
+
+
+@app.get("/api/schedules")
+def list_schedules() -> list[dict[str, Any]]:
+    with db() as connection:
+        rows = connection.execute("SELECT * FROM schedules ORDER BY next_run_at").fetchall()
+    return [schedule_view(row) for row in rows]
+
+
+def scheduler_tick(current: datetime | None = None) -> list[dict[str, Any]]:
+    """Run every source whose schedule is due. Returns one summary per run attempted."""
+    current = current or datetime.now(UTC)
+    with db() as connection:
+        due = connection.execute(
+            "SELECT schedules.*, sources.name FROM schedules JOIN sources ON sources.id = schedules.source_id WHERE next_run_at <= ?",
+            (current.isoformat(),),
+        ).fetchall()
+        # Book the next slot *before* running, so a failing collector is retried
+        # at the next interval rather than every poll.
+        for row in due:
+            connection.execute(
+                "UPDATE schedules SET next_run_at = ?, last_run_at = ? WHERE source_id = ?",
+                ((current + timedelta(minutes=row["interval_minutes"])).isoformat(), current.isoformat(), row["source_id"]),
+            )
+
+    summaries = []
+    for row in due:
+        error = None
+        try:
+            status = collect(source_or_404(row["source_id"]))["status"]
+        except HTTPException as exc:
+            status, error = "failed", str(exc.detail)
+        except Exception as exc:  # keep the scheduler alive whatever one collector does
+            status, error = "failed", f"{exc.__class__.__name__}: {exc}"
+        if error and row["last_status"] != "failed":  # alert once when runs start failing, not every time
+            notify.notify(f"⚠️ ScrapeGuard scheduled run failed for {row['name']}: {error[:500]}")
+        if error:
+            log.warning("Scheduled run for %s failed: %s", row["source_id"], error)
+        with db() as connection:
+            connection.execute(
+                "UPDATE schedules SET last_status = ?, last_error = ? WHERE source_id = ?", (status, error, row["source_id"])
+            )
+        summaries.append({"source_id": row["source_id"], "status": status, "error": error})
+    return summaries
+
+
+async def scheduler_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(scheduler_tick)
+        except Exception:
+            log.exception("Scheduler tick failed")
+        await asyncio.sleep(SCHEDULER_POLL_SECONDS)

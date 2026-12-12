@@ -98,12 +98,31 @@ it's a CLI/network flakiness issue, not a sign anything is broken.
 - Thresholds are constants at the top of `backend/app/main.py`; 11 tests in
   `backend/tests/test_drift.py`.
 
+## Week 2, parts B and C: alerts and scheduled runs (2026-12-12)
+
+- **Alerts** (`backend/app/notify.py`): Slack and Discord incoming webhooks,
+  configured by environment variables. Messages on incident opened, incident
+  resolved, and scheduled run starting to fail. Sent on a background thread;
+  webhook failures are logged and never break a run.
+  `POST /api/notifications/test` checks the setup.
+- **One incident per outage:** while a source has an open incident, further
+  failing runs are added to its timeline instead of opening new incidents, so
+  repeated scheduled runs don't spam alerts.
+- **Scheduled runs:** `schedules` table, `PUT/DELETE /api/sources/{id}/schedule`,
+  `GET /api/schedules`, and a background loop (FastAPI lifespan) that triggers
+  due Bright Data collectors. Off by default per source; 60-minute minimum,
+  360 default. A failing collector is retried at the next interval, not every
+  poll, and alerts once.
+- Verified end to end against a live server with a fake webhook receiver and
+  a fake Bright Data CLI. 19 new tests (64 total).
+
 ## Not yet complete
 
 - **Real post-heal verification run.** Re-run collector `c_mt5vcktj27revhtp8n`
   after the approved heal and save it as the passing example, replacing the
   filtered subset. Highest-value open item.
-- Scheduling, notifications (Slack/email), scraper-agnostic SDK/webhook ingestion, PostgreSQL, auth,
-  multi-tenancy — see the roadmap (Weeks 2–8).
+- Dashboard UI for schedules and alert settings (API only so far).
+- Scraper-agnostic SDK/webhook ingestion, PostgreSQL, auth,
+  multi-tenancy — see the roadmap (Weeks 3–8).
 - Self-Healing Center page is still a scripted simulator, not wired to live
   incidents.
