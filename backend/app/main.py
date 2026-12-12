@@ -12,9 +12,10 @@ import os
 import sqlite3
 import subprocess
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
@@ -198,13 +199,14 @@ def row_dict(row: sqlite3.Row) -> dict[str, Any]:
     return dict(row)
 
 
-app = FastAPI(title="ScrapeGuard AI API", version="0.1.0")
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000"], allow_methods=["*"], allow_headers=["*"])
-
-
-@app.on_event("startup")
-def startup() -> None:
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     init_db()
+    yield
+
+
+app = FastAPI(title="ScrapeGuard AI API", version="0.1.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000"], allow_methods=["*"], allow_headers=["*"])
 
 
 @app.get("/api/health")
@@ -294,25 +296,63 @@ def run_collector(source_id: str, payload: BrightDataCommand) -> dict[str, Any]:
     return ingest(source_id, IngestPayload(records=records, raw_payload=records))
 
 
+def today_start() -> str:
+    return datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+
+def minutes_between(start: str, end: str) -> float:
+    return (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds() / 60
+
+
+def incident_stats(connection: sqlite3.Connection) -> dict[str, Any]:
+    """Open/resolved counts and mean time to recovery, computed from stored incidents."""
+    open_count = connection.execute("SELECT COUNT(*) AS value FROM incidents WHERE status != 'resolved'").fetchone()["value"]
+    resolved = connection.execute("SELECT created_at, resolved_at FROM incidents WHERE status = 'resolved' AND resolved_at IS NOT NULL").fetchall()
+    start = today_start()
+    durations = [minutes_between(row["created_at"], row["resolved_at"]) for row in resolved]
+    return {
+        "open": open_count,
+        "resolved_today": sum(1 for row in resolved if row["resolved_at"] >= start),
+        "avg_recovery_minutes": round(sum(durations) / len(durations), 1) if durations else 0,
+    }
+
+
 @app.get("/api/dashboard")
 def dashboard() -> dict[str, Any]:
+    start = today_start()
     with db() as connection:
         sources = connection.execute("SELECT COUNT(*) AS value FROM sources").fetchone()["value"]
-        jobs = connection.execute("SELECT COUNT(*) AS value FROM jobs").fetchone()["value"]
-        incidents = connection.execute("SELECT COUNT(*) AS value FROM incidents WHERE status != 'resolved'").fetchone()["value"]
-        latest = connection.execute("SELECT * FROM runs ORDER BY completed_at DESC LIMIT 1").fetchone()
+        # Every run stores its own copy of the jobs it saw, so count distinct
+        # listings/companies rather than raw rows (re-runs would double-count).
+        jobs = connection.execute("SELECT COUNT(DISTINCT COALESCE(source_url, id)) AS value FROM jobs").fetchone()["value"]
+        companies = connection.execute("SELECT COUNT(DISTINCT LOWER(TRIM(company))) AS value FROM jobs WHERE company IS NOT NULL AND TRIM(company) != ''").fetchone()["value"]
+        successful_runs = connection.execute("SELECT COUNT(*) AS value FROM runs WHERE status = 'healthy'").fetchone()["value"]
+        successful_today = connection.execute("SELECT COUNT(*) AS value FROM runs WHERE status = 'healthy' AND completed_at >= ?", (start,)).fetchone()["value"]
+        incident_summary = incident_stats(connection)
+        incidents = incident_summary["open"]
+        recent_runs = connection.execute("SELECT * FROM runs ORDER BY completed_at DESC LIMIT 2").fetchall()
+        latest = recent_runs[0] if recent_runs else None
+        previous = recent_runs[1] if len(recent_runs) > 1 else None
         source = connection.execute("SELECT * FROM sources ORDER BY updated_at DESC LIMIT 1").fetchone()
+        history = source_history(connection, source["id"]) if source else []
     validation = json.loads(latest["validation"]) if latest else {"field_quality": {}}
     field_qualities = [
         {"name": field.replace("_", " ").title(), "key": "job_title" if field == "title" else field, "percentage": percentage, "expectedType": "string", "nullCount": 0, "totalRecords": latest["record_count"] if latest else 0, "status": "optimal" if percentage >= 90 else "warning" if percentage >= 70 else "critical"}
         for field, percentage in validation.get("field_quality", {}).items()
     ]
     health_score = latest["health_score"] if latest else 0
+    health_trend = round(latest["health_score"] - previous["health_score"], 1) if latest and previous else 0
     primary_scraper = None
     if source:
-        primary_scraper = source_to_scraper(source, latest)
+        primary_scraper = source_to_scraper(source, history)
     return {
-        "stats": {"jobsTracked": jobs, "jobsTrackedTrend": 0, "companiesCount": 0, "companiesTrend": 0, "pipelineHealth": health_score, "pipelineHealthTrend": 0, "successfulRuns": 1 if latest and latest["status"] == "healthy" else 0, "successfulRunsToday": 1 if latest and latest["status"] == "healthy" else 0, "systemStatus": "healthy" if not incidents else "degraded", "openIncidentsCount": incidents, "resolvedIncidentsToday": 0, "avgRecoveryTimeMinutes": 0},
+        "stats": {
+            "jobsTracked": jobs, "jobsTrackedTrend": 0, "companiesCount": companies, "companiesTrend": 0,
+            "pipelineHealth": health_score, "pipelineHealthTrend": health_trend,
+            "successfulRuns": successful_runs, "successfulRunsToday": successful_today,
+            "systemStatus": "healthy" if not incidents else "degraded", "openIncidentsCount": incidents,
+            "resolvedIncidentsToday": incident_summary["resolved_today"], "avgRecoveryTimeMinutes": incident_summary["avg_recovery_minutes"],
+        },
         "fieldQualities": field_qualities,
         "primaryScraper": primary_scraper,
         "latest_run": row_dict(latest) if latest else None,
@@ -320,16 +360,32 @@ def dashboard() -> dict[str, Any]:
     }
 
 
-def source_to_scraper(source: sqlite3.Row, latest: sqlite3.Row | None) -> dict[str, Any]:
+HISTORY_LIMIT = 30
+
+
+def source_history(connection: sqlite3.Connection, source_id: str) -> list[sqlite3.Row]:
+    """A source's most recent runs, newest first."""
+    return connection.execute(
+        "SELECT * FROM runs WHERE source_id = ? ORDER BY completed_at DESC LIMIT ?", (source_id, HISTORY_LIMIT)
+    ).fetchall()
+
+
+def source_to_scraper(source: sqlite3.Row, history: list[sqlite3.Row]) -> dict[str, Any]:
     target_domain = source["target_url"].split("/")[2] if "://" in source["target_url"] else source["target_url"]
+    latest = history[0] if history else None
     validation = json.loads(latest["validation"]) if latest else {"field_quality": {}}
+    success_rate = round(100 * sum(run["status"] == "healthy" for run in history) / len(history), 1) if history else 0
     return {
         "id": source["id"], "name": source["name"], "targetDomain": target_domain, "collectorId": source["collector_id"] or "pending", "status": source["status"],
         "healthScore": latest["health_score"] if latest else 0, "lastRunTime": latest["completed_at"] if latest else source["updated_at"], "lastRunRecords": latest["record_count"] if latest else 0,
-        "avgLatencySeconds": 0, "successRate": 100 if latest and latest["status"] == "healthy" else 0, "proxyNetwork": "Bright Data Scraper Studio",
-        "totalJobsExtracted": latest["record_count"] if latest else 0, "schemaVersion": "v1",
+        "avgLatencySeconds": 0, "successRate": success_rate, "proxyNetwork": "Bright Data Scraper Studio",
+        "totalJobsExtracted": sum(run["record_count"] for run in history), "schemaVersion": "v1",
         "fields": [{"field": field, "type": "string", "required": True, "expected": True, "actual": percentage > 0, "sampleValue": "Validated" if percentage else "Missing", "matchRate": percentage} for field, percentage in validation.get("field_quality", {}).items()],
-        "metricsHistory": [{"timestamp": latest["completed_at"], "timeLabel": "Latest run", "health": latest["health_score"], "latency": 0, "recordsExtracted": latest["record_count"], "successRate": 100 if latest["status"] == "healthy" else 0}] if latest else [],
+        # Oldest first so charts read left-to-right in time order.
+        "metricsHistory": [
+            {"timestamp": run["completed_at"], "timeLabel": human_time(run["completed_at"]), "health": run["health_score"], "latency": 0, "recordsExtracted": run["record_count"], "successRate": 100 if run["status"] == "healthy" else 0}
+            for run in reversed(history)
+        ],
     }
 
 
@@ -337,8 +393,9 @@ def source_to_scraper(source: sqlite3.Row, latest: sqlite3.Row | None) -> dict[s
 def scrapers() -> list[dict[str, Any]]:
     with db() as connection:
         sources = connection.execute("SELECT * FROM sources ORDER BY updated_at DESC").fetchall()
-        runs = {row["source_id"]: row for row in connection.execute("SELECT * FROM runs WHERE id IN (SELECT MAX(id) FROM runs GROUP BY source_id)").fetchall()}
-    return [source_to_scraper(source, runs.get(source["id"])) for source in sources]
+        # Run IDs are random, so "latest" must come from completed_at, not MAX(id).
+        histories = {source["id"]: source_history(connection, source["id"]) for source in sources}
+    return [source_to_scraper(source, histories[source["id"]]) for source in sources]
 
 
 def job_to_view(row: sqlite3.Row, source: sqlite3.Row | None) -> dict[str, Any]:
