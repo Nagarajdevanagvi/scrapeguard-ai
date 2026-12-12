@@ -1,7 +1,7 @@
 # ScrapeGuard AI — Project Status & Handoff
 
-**Last updated:** 2026-08-23 (final submission day)
-**Current branch:** `develop`
+**Last updated:** 2026-12-12 (post-hackathon, Week 1 of the product roadmap)
+**Current branch:** `main` (feature work on short-lived branches)
 **Remote repository:** `https://github.com/Nagarajdevanagvi/scrapeguard-ai`
 
 For setup, architecture, and demo instructions, see [`README.md`](README.md)
@@ -63,19 +63,37 @@ collector health (confirmed via direct `curl`/Node `fetch` loops against the
 same endpoint succeeding reliably). Just retry the command if it happens;
 it's a CLI/network flakiness issue, not a sign anything is broken.
 
+## Post-hackathon changes (Week 1, 2026-12-12)
+
+- **Tests and CI:** pytest suite in `backend/tests/` (34 tests) covering
+  normalization, the data contract (including the real Cutshort runs),
+  incident open → resolve, dashboard stats, and the heal endpoint with the
+  Bright Data CLI mocked. GitHub Actions runs it plus a frontend typecheck
+  and build on every push and PR.
+- **Real dashboard numbers:** companies tracked, successful runs (total and
+  today), incidents resolved today, mean recovery time, health trend, per-source
+  success rate and run history were hardcoded zeros or single-run values; all
+  are now computed from stored runs and incidents. Jobs tracked counts distinct
+  listings, so re-runs no longer double-count.
+- **Bug fix:** `/api/scrapers` chose each source's "latest" run with `MAX(id)`,
+  but run IDs are random, so it returned an arbitrary run. It now orders by
+  `completed_at`. A regression test covers this.
+- **Honest demo wording:** `scripts/seed_demo.sh` and `docs/DEMO_SCRIPT.md` now
+  say plainly that `cutshort-healed-run.json` is a 196-record clean subset of
+  the original run, not a post-heal re-run.
+- **Cleanup:** removed AI Studio template leftovers (`metadata.json`, Gemini
+  env vars, HMR comments), unused frontend dependencies (`@google/genai`,
+  `express`, `dotenv`, `motion`), stray empty `develop` files, and switched the
+  frontend to a committed npm lockfile. FastAPI startup uses `lifespan`
+  instead of the deprecated `on_event`.
+
 ## Not yet complete
 
-- PostgreSQL, auth, scheduling, queues, notifications, multi-tenancy —
-  intentionally out of scope for the deadline MVP (see README "Current
-  scope"). Post-hackathon roadmap item.
-- No automated tests yet.
-- Self-Healing Center page not wired to live data (see above).
-- Work is committed locally on `develop` but not yet pushed to GitHub as of
-  this writing.
-
-## Remaining priorities before submission
-
-1. Push to GitHub (`develop` branch).
-2. Teammate clones fresh, runs `scripts/seed_demo.sh`, records the demo using
-   [`docs/DEMO_SCRIPT.md`](docs/DEMO_SCRIPT.md).
-3. Submit repository + demo video.
+- **Real post-heal verification run.** Re-run collector `c_mt5vcktj27revhtp8n`
+  after the approved heal and save it as the passing example, replacing the
+  filtered subset. Highest-value open item.
+- Scheduling, notifications (Slack/email), drift detection against previous
+  runs, scraper-agnostic SDK/webhook ingestion, PostgreSQL, auth,
+  multi-tenancy — see the roadmap (Weeks 2–8).
+- Self-Healing Center page is still a scripted simulator, not wired to live
+  incidents.
