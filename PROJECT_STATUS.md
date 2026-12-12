@@ -87,13 +87,23 @@ it's a CLI/network flakiness issue, not a sign anything is broken.
   frontend to a committed npm lockfile. FastAPI startup uses `lifespan`
   instead of the deprecated `on_event`.
 
+## Week 2, part A: drift detection (2026-12-12)
+
+- Each run is compared with the median of the source's last 7 **healthy** runs.
+  ScrapeGuard flags a record count below 50% of usual, and any field (required
+  or optional) whose coverage drops 25+ percentage points from a usual 50%+.
+- Drift opens an incident titled "Unusual change from recent runs" and
+  resolves automatically like contract incidents. Broken runs never become
+  the new baseline, so a lasting break keeps being flagged.
+- Thresholds are constants at the top of `backend/app/main.py`; 11 tests in
+  `backend/tests/test_drift.py`.
+
 ## Not yet complete
 
 - **Real post-heal verification run.** Re-run collector `c_mt5vcktj27revhtp8n`
   after the approved heal and save it as the passing example, replacing the
   filtered subset. Highest-value open item.
-- Scheduling, notifications (Slack/email), drift detection against previous
-  runs, scraper-agnostic SDK/webhook ingestion, PostgreSQL, auth,
+- Scheduling, notifications (Slack/email), scraper-agnostic SDK/webhook ingestion, PostgreSQL, auth,
   multi-tenancy — see the roadmap (Weeks 2–8).
 - Self-Healing Center page is still a scripted simulator, not wired to live
   incidents.

@@ -20,6 +20,9 @@ ScrapeGuard AI sits between "the scraper ran" and "someone uses that data":
    minimum record count, duplicate rate).
 2. **Detects** violations and opens an incident with a transparent, rule-based
    diagnosis (not an LLM guess) as soon as a run fails the contract.
+   It also compares each run with the source's recent healthy runs, so it
+   catches sudden changes that fixed rules miss, such as an optional field
+   like `salary` dropping from 80% filled to 0%, or 270 records becoming 40.
 3. **Heals** by asking Bright Data's AI to fix the same collector in place —
    never rebuilding it from scratch.
 4. **Verifies** the fix by re-running the same collector and re-checking the

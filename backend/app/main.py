@@ -28,6 +28,12 @@ DATA_DIR = Path(os.getenv("SCRAPEGUARD_DATA_DIR", ROOT / "data"))
 DB_PATH = DATA_DIR / "scrapeguard.db"
 DEFAULT_REQUIRED_FIELDS = ["title", "company", "location", "source_url"]
 
+# Drift detection: compare each run with the source's recent *healthy* runs.
+BASELINE_RUNS = 7            # how many recent healthy runs form "normal"
+VOLUME_DROP_RATIO = 0.5      # flag if records fall below 50% of the usual count
+FIELD_DROP_POINTS = 25.0     # flag if a field's coverage falls by 25+ percentage points...
+FIELD_BASELINE_MIN = 50.0    # ...but only for fields that were usually at least 50% filled
+
 
 def now() -> str:
     return datetime.now(UTC).isoformat()
@@ -176,15 +182,54 @@ def validate(records: list[dict[str, Any]], required_fields: list[str], min_reco
             issues.append(f"{field} completeness is {quality}% (minimum 90%).")
     if duplicate_rate > 0.10:
         issues.append(f"Duplicate rate is {round(duplicate_rate * 100, 1)}% (maximum 10%).")
+    # Coverage of every known field (required or optional), used for drift detection.
+    field_coverage = {
+        field: round(sum(bool(row.get(field)) for row in normalized) / len(normalized) * 100, 1) if normalized else 0
+        for field in (normalized[0].keys() if normalized else [])
+    }
     return {
         "passed": not issues,
         "health_score": health,
         "record_count": len(normalized),
         "field_quality": field_quality,
+        "field_coverage": field_coverage,
         "duplicate_rate": round(duplicate_rate * 100, 1),
         "issues": issues,
         "normalized": normalized,
     }
+
+
+def median(values: list[float]) -> float:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def detect_drift(contract: dict[str, Any], baselines: list[dict[str, Any]]) -> list[str]:
+    """Compare one run with recent healthy runs and describe any sudden drops.
+
+    Fixed contract rules miss problems like an optional field (salary) going from
+    80% filled to 0%, or 270 records shrinking to 40 while staying above the
+    minimum. This catches those by comparing with what was normal for this source.
+    """
+    if not baselines:
+        return []  # nothing to compare with yet
+    issues: list[str] = []
+
+    usual_count = median([baseline["record_count"] for baseline in baselines])
+    if usual_count and contract["record_count"] < usual_count * VOLUME_DROP_RATIO:
+        drop = round(100 * (1 - contract["record_count"] / usual_count))
+        issues.append(f"Record count dropped to {contract['record_count']} from a usual {usual_count:g} ({drop}% fewer).")
+
+    already_reported = {issue.split(" ")[0] for issue in contract["issues"]}
+    for field, current in contract.get("field_coverage", {}).items():
+        history = [baseline["field_coverage"][field] for baseline in baselines if field in baseline.get("field_coverage", {})]
+        if not history or field in already_reported:
+            continue
+        usual = median(history)
+        if usual >= FIELD_BASELINE_MIN and current <= usual - FIELD_DROP_POINTS:
+            issues.append(f"{field} coverage dropped from a usual {usual:g}% to {current}%.")
+    return issues
 
 
 def source_or_404(source_id: str) -> sqlite3.Row:
@@ -238,6 +283,17 @@ def list_sources() -> list[dict[str, Any]]:
 def ingest(source_id: str, payload: IngestPayload) -> dict[str, Any]:
     source = source_or_404(source_id)
     contract = validate(payload.records, json.loads(source["required_fields"]), source["min_records"])
+    with db() as connection:
+        baseline_rows = connection.execute(
+            "SELECT validation FROM runs WHERE source_id = ? AND status = 'healthy' ORDER BY completed_at DESC LIMIT ?",
+            (source_id, BASELINE_RUNS),
+        ).fetchall()
+    drift = detect_drift(contract, [json.loads(row["validation"]) for row in baseline_rows])
+    rule_issues = list(contract["issues"])
+    contract["drift"] = drift
+    contract["baseline_runs"] = len(baseline_rows)
+    contract["issues"] = rule_issues + drift
+    contract["passed"] = not contract["issues"]
     run_id = f"run_{uuid.uuid4().hex[:12]}"
     status = "healthy" if contract["passed"] else "degraded"
     completed_at = now()
@@ -255,7 +311,7 @@ def ingest(source_id: str, payload: IngestPayload) -> dict[str, Any]:
             severity = "critical" if contract["health_score"] < source["alert_threshold"] else "warning"
             connection.execute(
                 "INSERT INTO incidents VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, NULL, ?, NULL)",
-                (incident_id, source_id, run_id, severity, "Data contract violation detected", diagnosis, previous["health_score"] if previous else None, contract["health_score"], completed_at),
+                (incident_id, source_id, run_id, severity, "Data contract violation detected" if rule_issues else "Unusual change from recent runs", diagnosis, previous["health_score"] if previous else None, contract["health_score"], completed_at),
             )
             connection.execute("INSERT INTO recovery_events VALUES (?, ?, 'detect', ?, ?)", (f"evt_{uuid.uuid4().hex[:10]}", incident_id, diagnosis, completed_at))
             incident = {"id": incident_id, "severity": severity, "diagnosis": diagnosis}
