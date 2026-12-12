@@ -7,9 +7,13 @@
 #      c_mt5vcktj27revhtp8n. 271 real job records; the "company" field was
 #      only ~72% complete, so this fails our data contract and opens an
 #      incident.
-#   2. examples/cutshort-healed-run.json  - a re-run of the SAME collector
-#      after Bright Data's AI healed the "company" extraction. This passes
-#      the contract and should auto-resolve the incident.
+#   2. examples/cutshort-healed-run.json  - a 196-record SUBSET of that same
+#      real run, keeping only records where every required field is present.
+#      It is NOT a fresh post-heal re-run: the real heal + approve cycle
+#      succeeded, but the full verification re-run hit Bright Data CLI
+#      polling errors (see PROJECT_STATUS.md). This subset stands in for a
+#      passing run so the auto-resolve flow can be demonstrated. Replace it
+#      with a real post-heal run as soon as one is captured.
 #
 # Usage:
 #   ./scripts/seed_demo.sh
@@ -91,7 +95,7 @@ curl -sS -X POST "$API/api/sources/$SOURCE_ID/ingest" -H 'Content-Type: applicat
 pause "Open http://localhost:3000/incidents — an incident should now be open (company field completeness below contract threshold). Click it to show the root cause and affected fields."
 
 echo
-echo "=== Step 2: ingesting the healed re-run (same collector, after Bright Data AI heal + approval) ==="
+echo "=== Step 2: ingesting a passing run (196-record clean subset of the real run; stand-in for the post-heal re-run) ==="
 wrap_records "$ROOT/examples/cutshort-healed-run.json" > /tmp/scrapeguard-run2.json
 curl -sS -X POST "$API/api/sources/$SOURCE_ID/ingest" -H 'Content-Type: application/json' \
   --data @/tmp/scrapeguard-run2.json | python3 -m json.tool

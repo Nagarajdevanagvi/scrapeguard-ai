@@ -1,5 +1,7 @@
 # ScrapeGuard AI
 
+[![CI](https://github.com/Nagarajdevanagvi/scrapeguard-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/Nagarajdevanagvi/scrapeguard-ai/actions/workflows/ci.yml)
+
 **A self-healing monitoring layer for web-data scrapers.**
 
 Built for the [WeMakeDevs × Bright Data "Into the Scrape-Verse" Hackathon](https://www.wemakedevs.org/hackathons/scrape-verse).
@@ -18,6 +20,9 @@ ScrapeGuard AI sits between "the scraper ran" and "someone uses that data":
    minimum record count, duplicate rate).
 2. **Detects** violations and opens an incident with a transparent, rule-based
    diagnosis (not an LLM guess) as soon as a run fails the contract.
+   It also compares each run with the source's recent healthy runs, so it
+   catches sudden changes that fixed rules miss, such as an optional field
+   like `salary` dropping from 80% filled to 0%, or 270 records becoming 40.
 3. **Heals** by asking Bright Data's AI to fix the same collector in place —
    never rebuilding it from scratch.
 4. **Verifies** the fix by re-running the same collector and re-checking the
@@ -77,7 +82,7 @@ python3 -m venv .venv
 ```bash
 # 2. Frontend (new terminal)
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
@@ -99,6 +104,44 @@ seed script replays already-captured real output. The CLI is only needed if
 you want to trigger a fresh live run or heal yourself (see
 [`docs/BRIGHT_DATA_SETUP.md`](docs/BRIGHT_DATA_SETUP.md)).
 
+## Alerts and scheduled runs
+
+**Alerts.** Set `SCRAPEGUARD_SLACK_WEBHOOK_URL` and/or
+`SCRAPEGUARD_DISCORD_WEBHOOK_URL` before starting the backend (see
+`.env.example`). ScrapeGuard posts a message when an incident opens, when it
+resolves, and when a scheduled run starts failing. While an incident is open,
+further failing runs are added to it instead of opening new incidents, so one
+outage means one alert. Check your setup with:
+
+```bash
+curl -X POST http://localhost:8000/api/notifications/test
+```
+
+**Scheduled runs.** Off by default for every source, because each run uses
+Bright Data credits. Turn it on per source (minimum 60 minutes, default 360):
+
+```bash
+curl -X PUT http://localhost:8000/api/sources/<source_id>/schedule \
+  -H 'Content-Type: application/json' -d '{"interval_minutes": 360}'
+curl http://localhost:8000/api/schedules            # status of every schedule
+curl -X DELETE http://localhost:8000/api/sources/<source_id>/schedule
+```
+
+The first run happens one interval after you turn it on. Scheduled runs need
+the Bright Data CLI to be logged in on the machine running the backend.
+
+## Running the tests
+
+```bash
+.venv/bin/pip install -r backend/requirements-dev.txt
+.venv/bin/python -m pytest
+```
+
+The suite covers normalization, the data contract (including the real
+Cutshort runs in `examples/`), the incident open → resolve loop, dashboard
+statistics, and the heal endpoint (with the Bright Data CLI mocked). CI runs
+it, plus a frontend typecheck and build, on every push and pull request.
+
 ## Repo layout
 
 ```
@@ -112,12 +155,15 @@ docs/BRIGHT_DATA_SETUP.md  Collector create/run/heal instructions + incident
                             history (why the collector ID changed mid-hackathon)
 docs/DEMO_SCRIPT.md     Narration script for the demo recording
 scripts/seed_demo.sh    Replays real evidence into a fresh local backend
+backend/tests/          pytest suite
+.github/workflows/ci.yml  CI: backend tests + frontend typecheck/build
 ```
 
 ## Current scope
 
 This is a hackathon MVP, not the production build. Deliberately out of scope
-for now: PostgreSQL (SQLite is enough to prove the loop), auth,
-multi-tenancy, scheduling/queues, and notifications. The plan is to keep
+for now: PostgreSQL (SQLite is enough to prove the loop), auth, and
+multi-tenancy. Tests, CI, drift detection, alerts and scheduled runs were
+added after the hackathon. The plan is to keep
 building this into a real product after the hackathon — see
 [`PROJECT_STATUS.md`](PROJECT_STATUS.md) for the detailed handoff notes.

@@ -7,25 +7,38 @@ contract before downstream customers can consume it.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import sqlite3
 import subprocess
 import uuid
-from contextlib import contextmanager
-from datetime import UTC, datetime
+from contextlib import asynccontextmanager, contextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, HttpUrl
 
+from backend.app import notify
+
+log = logging.getLogger("scrapeguard")
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = Path(os.getenv("SCRAPEGUARD_DATA_DIR", ROOT / "data"))
 DB_PATH = DATA_DIR / "scrapeguard.db"
 DEFAULT_REQUIRED_FIELDS = ["title", "company", "location", "source_url"]
+
+# Drift detection: compare each run with the source's recent *healthy* runs.
+BASELINE_RUNS = 7            # how many recent healthy runs form "normal"
+VOLUME_DROP_RATIO = 0.5      # flag if records fall below 50% of the usual count
+FIELD_DROP_POINTS = 25.0     # flag if a field's coverage falls by 25+ percentage points...
+FIELD_BASELINE_MIN = 50.0    # ...but only for fields that were usually at least 50% filled
 
 
 def now() -> str:
@@ -94,6 +107,11 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS recovery_events (
               id TEXT PRIMARY KEY, incident_id TEXT NOT NULL, stage TEXT NOT NULL,
               message TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS schedules (
+              source_id TEXT PRIMARY KEY, interval_minutes INTEGER NOT NULL, next_run_at TEXT NOT NULL,
+              last_run_at TEXT, last_status TEXT, last_error TEXT,
+              FOREIGN KEY(source_id) REFERENCES sources(id)
             );
             """
         )
@@ -175,15 +193,54 @@ def validate(records: list[dict[str, Any]], required_fields: list[str], min_reco
             issues.append(f"{field} completeness is {quality}% (minimum 90%).")
     if duplicate_rate > 0.10:
         issues.append(f"Duplicate rate is {round(duplicate_rate * 100, 1)}% (maximum 10%).")
+    # Coverage of every known field (required or optional), used for drift detection.
+    field_coverage = {
+        field: round(sum(bool(row.get(field)) for row in normalized) / len(normalized) * 100, 1) if normalized else 0
+        for field in (normalized[0].keys() if normalized else [])
+    }
     return {
         "passed": not issues,
         "health_score": health,
         "record_count": len(normalized),
         "field_quality": field_quality,
+        "field_coverage": field_coverage,
         "duplicate_rate": round(duplicate_rate * 100, 1),
         "issues": issues,
         "normalized": normalized,
     }
+
+
+def median(values: list[float]) -> float:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def detect_drift(contract: dict[str, Any], baselines: list[dict[str, Any]]) -> list[str]:
+    """Compare one run with recent healthy runs and describe any sudden drops.
+
+    Fixed contract rules miss problems like an optional field (salary) going from
+    80% filled to 0%, or 270 records shrinking to 40 while staying above the
+    minimum. This catches those by comparing with what was normal for this source.
+    """
+    if not baselines:
+        return []  # nothing to compare with yet
+    issues: list[str] = []
+
+    usual_count = median([baseline["record_count"] for baseline in baselines])
+    if usual_count and contract["record_count"] < usual_count * VOLUME_DROP_RATIO:
+        drop = round(100 * (1 - contract["record_count"] / usual_count))
+        issues.append(f"Record count dropped to {contract['record_count']} from a usual {usual_count:g} ({drop}% fewer).")
+
+    already_reported = {issue.split(" ")[0] for issue in contract["issues"]}
+    for field, current in contract.get("field_coverage", {}).items():
+        history = [baseline["field_coverage"][field] for baseline in baselines if field in baseline.get("field_coverage", {})]
+        if not history or field in already_reported:
+            continue
+        usual = median(history)
+        if usual >= FIELD_BASELINE_MIN and current <= usual - FIELD_DROP_POINTS:
+            issues.append(f"{field} coverage dropped from a usual {usual:g}% to {current}%.")
+    return issues
 
 
 def source_or_404(source_id: str) -> sqlite3.Row:
@@ -198,13 +255,21 @@ def row_dict(row: sqlite3.Row) -> dict[str, Any]:
     return dict(row)
 
 
-app = FastAPI(title="ScrapeGuard AI API", version="0.1.0")
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000"], allow_methods=["*"], allow_headers=["*"])
-
-
-@app.on_event("startup")
-def startup() -> None:
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     init_db()
+    task = None
+    if os.getenv("SCRAPEGUARD_SCHEDULER", "on").lower() != "off":
+        task = asyncio.create_task(scheduler_loop())
+    yield
+    if task:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title="ScrapeGuard AI API", version="0.1.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000"], allow_methods=["*"], allow_headers=["*"])
 
 
 @app.get("/api/health")
@@ -236,6 +301,17 @@ def list_sources() -> list[dict[str, Any]]:
 def ingest(source_id: str, payload: IngestPayload) -> dict[str, Any]:
     source = source_or_404(source_id)
     contract = validate(payload.records, json.loads(source["required_fields"]), source["min_records"])
+    with db() as connection:
+        baseline_rows = connection.execute(
+            "SELECT validation FROM runs WHERE source_id = ? AND status = 'healthy' ORDER BY completed_at DESC LIMIT ?",
+            (source_id, BASELINE_RUNS),
+        ).fetchall()
+    drift = detect_drift(contract, [json.loads(row["validation"]) for row in baseline_rows])
+    rule_issues = list(contract["issues"])
+    contract["drift"] = drift
+    contract["baseline_runs"] = len(baseline_rows)
+    contract["issues"] = rule_issues + drift
+    contract["passed"] = not contract["issues"]
     run_id = f"run_{uuid.uuid4().hex[:12]}"
     status = "healthy" if contract["passed"] else "degraded"
     completed_at = now()
@@ -247,21 +323,40 @@ def ingest(source_id: str, payload: IngestPayload) -> dict[str, Any]:
         connection.execute("UPDATE sources SET status = ?, updated_at = ? WHERE id = ?", (status, completed_at, source_id))
         incident = None
         resolved_incidents: list[str] = []
-        if not contract["passed"]:
+        alerts: list[str] = []
+        already_open = connection.execute(
+            "SELECT id, severity FROM incidents WHERE source_id = ? AND status IN ('open', 'healing') ORDER BY created_at DESC LIMIT 1", (source_id,)
+        ).fetchone()
+        if not contract["passed"] and already_open:
+            # The source is still broken: add this run to the open incident instead of
+            # opening (and alerting on) a new one every time a scheduled run fails.
+            diagnosis = " ".join(contract["issues"])
+            connection.execute(
+                "INSERT INTO recovery_events VALUES (?, ?, 'detect', ?, ?)",
+                (f"evt_{uuid.uuid4().hex[:10]}", already_open["id"], f"Run {run_id} still failing: {diagnosis}", completed_at),
+            )
+            incident = {"id": already_open["id"], "severity": already_open["severity"], "diagnosis": diagnosis, "ongoing": True}
+        elif not contract["passed"]:
             incident_id = f"inc_{uuid.uuid4().hex[:10]}"
             diagnosis = " ".join(contract["issues"])
             severity = "critical" if contract["health_score"] < source["alert_threshold"] else "warning"
+            title = "Data contract violation detected" if rule_issues else "Unusual change from recent runs"
             connection.execute(
                 "INSERT INTO incidents VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, NULL, ?, NULL)",
-                (incident_id, source_id, run_id, severity, "Data contract violation detected", diagnosis, previous["health_score"] if previous else None, contract["health_score"], completed_at),
+                (incident_id, source_id, run_id, severity, title, diagnosis, previous["health_score"] if previous else None, contract["health_score"], completed_at),
             )
             connection.execute("INSERT INTO recovery_events VALUES (?, ?, 'detect', ?, ?)", (f"evt_{uuid.uuid4().hex[:10]}", incident_id, diagnosis, completed_at))
-            incident = {"id": incident_id, "severity": severity, "diagnosis": diagnosis}
+            incident = {"id": incident_id, "severity": severity, "diagnosis": diagnosis, "ongoing": False}
+            icon = "🔴" if severity == "critical" else "🟠"
+            alerts.append(
+                f"{icon} ScrapeGuard {severity} incident on {source['name']}: {title}\n"
+                f"{diagnosis}\nRun {run_id}: {contract['record_count']} records, health {contract['health_score']}."
+            )
         else:
             # A healthy run closes the loop: any incident still open/healing for this
             # source is the one this run just proved recovered from.
             open_incidents = connection.execute(
-                "SELECT id FROM incidents WHERE source_id = ? AND status IN ('open', 'healing')", (source_id,)
+                "SELECT id, created_at FROM incidents WHERE source_id = ? AND status IN ('open', 'healing')", (source_id,)
             ).fetchall()
             for row in open_incidents:
                 connection.execute(
@@ -273,16 +368,27 @@ def ingest(source_id: str, payload: IngestPayload) -> dict[str, Any]:
                     (f"evt_{uuid.uuid4().hex[:10]}", row["id"], f"Run {run_id} passed the data contract (health {contract['health_score']}). Incident resolved.", completed_at),
                 )
                 resolved_incidents.append(row["id"])
+                alerts.append(
+                    f"✅ ScrapeGuard incident resolved on {source['name']}: run {run_id} passed "
+                    f"(health {contract['health_score']}) after {round(minutes_between(row['created_at'], completed_at), 1)} min."
+                )
+    for message in alerts:
+        notify.notify(message)
     return {"run_id": run_id, "status": status, "validation": {key: value for key, value in contract.items() if key != "normalized"}, "incident": incident, "resolved_incidents": resolved_incidents}
 
 
 @app.post("/api/sources/{source_id}/run", status_code=201)
 def run_collector(source_id: str, payload: BrightDataCommand) -> dict[str, Any]:
     """Run the configured collector through the authenticated Bright Data CLI, then ingest it."""
-    source = source_or_404(source_id)
+    return collect(source_or_404(source_id), payload.target_url)
+
+
+def collect(source: sqlite3.Row, target_url: HttpUrl | str | None = None) -> dict[str, Any]:
+    """Run a source's Bright Data collector via the CLI and ingest the result."""
+    source_id = source["id"]
     if not source["collector_id"]:
         raise HTTPException(409, "This source has no Bright Data Collector ID yet")
-    target_url = str(payload.target_url or source["target_url"])
+    target_url = str(target_url or source["target_url"])
     command = ["npx", "-p", "@brightdata/cli", "bdata", "scraper", "run", source["collector_id"], target_url, "--pretty"]
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=300)
@@ -294,25 +400,63 @@ def run_collector(source_id: str, payload: BrightDataCommand) -> dict[str, Any]:
     return ingest(source_id, IngestPayload(records=records, raw_payload=records))
 
 
+def today_start() -> str:
+    return datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+
+def minutes_between(start: str, end: str) -> float:
+    return (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds() / 60
+
+
+def incident_stats(connection: sqlite3.Connection) -> dict[str, Any]:
+    """Open/resolved counts and mean time to recovery, computed from stored incidents."""
+    open_count = connection.execute("SELECT COUNT(*) AS value FROM incidents WHERE status != 'resolved'").fetchone()["value"]
+    resolved = connection.execute("SELECT created_at, resolved_at FROM incidents WHERE status = 'resolved' AND resolved_at IS NOT NULL").fetchall()
+    start = today_start()
+    durations = [minutes_between(row["created_at"], row["resolved_at"]) for row in resolved]
+    return {
+        "open": open_count,
+        "resolved_today": sum(1 for row in resolved if row["resolved_at"] >= start),
+        "avg_recovery_minutes": round(sum(durations) / len(durations), 1) if durations else 0,
+    }
+
+
 @app.get("/api/dashboard")
 def dashboard() -> dict[str, Any]:
+    start = today_start()
     with db() as connection:
         sources = connection.execute("SELECT COUNT(*) AS value FROM sources").fetchone()["value"]
-        jobs = connection.execute("SELECT COUNT(*) AS value FROM jobs").fetchone()["value"]
-        incidents = connection.execute("SELECT COUNT(*) AS value FROM incidents WHERE status != 'resolved'").fetchone()["value"]
-        latest = connection.execute("SELECT * FROM runs ORDER BY completed_at DESC LIMIT 1").fetchone()
+        # Every run stores its own copy of the jobs it saw, so count distinct
+        # listings/companies rather than raw rows (re-runs would double-count).
+        jobs = connection.execute("SELECT COUNT(DISTINCT COALESCE(source_url, id)) AS value FROM jobs").fetchone()["value"]
+        companies = connection.execute("SELECT COUNT(DISTINCT LOWER(TRIM(company))) AS value FROM jobs WHERE company IS NOT NULL AND TRIM(company) != ''").fetchone()["value"]
+        successful_runs = connection.execute("SELECT COUNT(*) AS value FROM runs WHERE status = 'healthy'").fetchone()["value"]
+        successful_today = connection.execute("SELECT COUNT(*) AS value FROM runs WHERE status = 'healthy' AND completed_at >= ?", (start,)).fetchone()["value"]
+        incident_summary = incident_stats(connection)
+        incidents = incident_summary["open"]
+        recent_runs = connection.execute("SELECT * FROM runs ORDER BY completed_at DESC LIMIT 2").fetchall()
+        latest = recent_runs[0] if recent_runs else None
+        previous = recent_runs[1] if len(recent_runs) > 1 else None
         source = connection.execute("SELECT * FROM sources ORDER BY updated_at DESC LIMIT 1").fetchone()
+        history = source_history(connection, source["id"]) if source else []
     validation = json.loads(latest["validation"]) if latest else {"field_quality": {}}
     field_qualities = [
         {"name": field.replace("_", " ").title(), "key": "job_title" if field == "title" else field, "percentage": percentage, "expectedType": "string", "nullCount": 0, "totalRecords": latest["record_count"] if latest else 0, "status": "optimal" if percentage >= 90 else "warning" if percentage >= 70 else "critical"}
         for field, percentage in validation.get("field_quality", {}).items()
     ]
     health_score = latest["health_score"] if latest else 0
+    health_trend = round(latest["health_score"] - previous["health_score"], 1) if latest and previous else 0
     primary_scraper = None
     if source:
-        primary_scraper = source_to_scraper(source, latest)
+        primary_scraper = source_to_scraper(source, history)
     return {
-        "stats": {"jobsTracked": jobs, "jobsTrackedTrend": 0, "companiesCount": 0, "companiesTrend": 0, "pipelineHealth": health_score, "pipelineHealthTrend": 0, "successfulRuns": 1 if latest and latest["status"] == "healthy" else 0, "successfulRunsToday": 1 if latest and latest["status"] == "healthy" else 0, "systemStatus": "healthy" if not incidents else "degraded", "openIncidentsCount": incidents, "resolvedIncidentsToday": 0, "avgRecoveryTimeMinutes": 0},
+        "stats": {
+            "jobsTracked": jobs, "jobsTrackedTrend": 0, "companiesCount": companies, "companiesTrend": 0,
+            "pipelineHealth": health_score, "pipelineHealthTrend": health_trend,
+            "successfulRuns": successful_runs, "successfulRunsToday": successful_today,
+            "systemStatus": "healthy" if not incidents else "degraded", "openIncidentsCount": incidents,
+            "resolvedIncidentsToday": incident_summary["resolved_today"], "avgRecoveryTimeMinutes": incident_summary["avg_recovery_minutes"],
+        },
         "fieldQualities": field_qualities,
         "primaryScraper": primary_scraper,
         "latest_run": row_dict(latest) if latest else None,
@@ -320,16 +464,32 @@ def dashboard() -> dict[str, Any]:
     }
 
 
-def source_to_scraper(source: sqlite3.Row, latest: sqlite3.Row | None) -> dict[str, Any]:
+HISTORY_LIMIT = 30
+
+
+def source_history(connection: sqlite3.Connection, source_id: str) -> list[sqlite3.Row]:
+    """A source's most recent runs, newest first."""
+    return connection.execute(
+        "SELECT * FROM runs WHERE source_id = ? ORDER BY completed_at DESC LIMIT ?", (source_id, HISTORY_LIMIT)
+    ).fetchall()
+
+
+def source_to_scraper(source: sqlite3.Row, history: list[sqlite3.Row]) -> dict[str, Any]:
     target_domain = source["target_url"].split("/")[2] if "://" in source["target_url"] else source["target_url"]
+    latest = history[0] if history else None
     validation = json.loads(latest["validation"]) if latest else {"field_quality": {}}
+    success_rate = round(100 * sum(run["status"] == "healthy" for run in history) / len(history), 1) if history else 0
     return {
         "id": source["id"], "name": source["name"], "targetDomain": target_domain, "collectorId": source["collector_id"] or "pending", "status": source["status"],
         "healthScore": latest["health_score"] if latest else 0, "lastRunTime": latest["completed_at"] if latest else source["updated_at"], "lastRunRecords": latest["record_count"] if latest else 0,
-        "avgLatencySeconds": 0, "successRate": 100 if latest and latest["status"] == "healthy" else 0, "proxyNetwork": "Bright Data Scraper Studio",
-        "totalJobsExtracted": latest["record_count"] if latest else 0, "schemaVersion": "v1",
+        "avgLatencySeconds": 0, "successRate": success_rate, "proxyNetwork": "Bright Data Scraper Studio",
+        "totalJobsExtracted": sum(run["record_count"] for run in history), "schemaVersion": "v1",
         "fields": [{"field": field, "type": "string", "required": True, "expected": True, "actual": percentage > 0, "sampleValue": "Validated" if percentage else "Missing", "matchRate": percentage} for field, percentage in validation.get("field_quality", {}).items()],
-        "metricsHistory": [{"timestamp": latest["completed_at"], "timeLabel": "Latest run", "health": latest["health_score"], "latency": 0, "recordsExtracted": latest["record_count"], "successRate": 100 if latest["status"] == "healthy" else 0}] if latest else [],
+        # Oldest first so charts read left-to-right in time order.
+        "metricsHistory": [
+            {"timestamp": run["completed_at"], "timeLabel": human_time(run["completed_at"]), "health": run["health_score"], "latency": 0, "recordsExtracted": run["record_count"], "successRate": 100 if run["status"] == "healthy" else 0}
+            for run in reversed(history)
+        ],
     }
 
 
@@ -337,8 +497,9 @@ def source_to_scraper(source: sqlite3.Row, latest: sqlite3.Row | None) -> dict[s
 def scrapers() -> list[dict[str, Any]]:
     with db() as connection:
         sources = connection.execute("SELECT * FROM sources ORDER BY updated_at DESC").fetchall()
-        runs = {row["source_id"]: row for row in connection.execute("SELECT * FROM runs WHERE id IN (SELECT MAX(id) FROM runs GROUP BY source_id)").fetchall()}
-    return [source_to_scraper(source, runs.get(source["id"])) for source in sources]
+        # Run IDs are random, so "latest" must come from completed_at, not MAX(id).
+        histories = {source["id"]: source_history(connection, source["id"]) for source in sources}
+    return [source_to_scraper(source, histories[source["id"]]) for source in sources]
 
 
 def job_to_view(row: sqlite3.Row, source: sqlite3.Row | None) -> dict[str, Any]:
@@ -473,3 +634,107 @@ def heal(incident_id: str, payload: BrightDataCommand) -> dict[str, Any]:
     if result.returncode:
         raise HTTPException(502, f"Bright Data heal command failed: {message}")
     return {"incident_id": incident_id, "collector_id": incident["collector_id"], "status": "healing", "output": message}
+
+
+# --- Alerts ---------------------------------------------------------------
+
+
+@app.post("/api/notifications/test")
+def test_notifications() -> dict[str, Any]:
+    """Send a test message to every configured alert channel."""
+    if not notify.configured_channels():
+        raise HTTPException(409, "No alert channels configured. Set SCRAPEGUARD_SLACK_WEBHOOK_URL and/or SCRAPEGUARD_DISCORD_WEBHOOK_URL.")
+    return {"results": notify.deliver("👋 ScrapeGuard test alert: notifications are working.")}
+
+
+# --- Scheduled runs -------------------------------------------------------
+# Off by default for every source, because each run uses Bright Data credits.
+
+SCHEDULER_POLL_SECONDS = int(os.getenv("SCRAPEGUARD_SCHEDULER_POLL_SECONDS", "60"))
+MIN_INTERVAL_MINUTES = 60
+SUGGESTED_INTERVAL_MINUTES = 360  # every 6 hours
+
+
+class ScheduleUpdate(BaseModel):
+    interval_minutes: int = Field(default=SUGGESTED_INTERVAL_MINUTES, ge=MIN_INTERVAL_MINUTES, le=7 * 24 * 60)
+
+
+def schedule_view(row: sqlite3.Row) -> dict[str, Any]:
+    return {key: row[key] for key in ("source_id", "interval_minutes", "next_run_at", "last_run_at", "last_status", "last_error")}
+
+
+@app.put("/api/sources/{source_id}/schedule")
+def set_schedule(source_id: str, payload: ScheduleUpdate) -> dict[str, Any]:
+    """Run this source's collector every `interval_minutes`. The first run is one interval from now."""
+    source = source_or_404(source_id)
+    if not source["collector_id"]:
+        raise HTTPException(409, "Only sources with a Bright Data Collector ID can be scheduled")
+    next_run_at = (datetime.now(UTC) + timedelta(minutes=payload.interval_minutes)).isoformat()
+    with db() as connection:
+        connection.execute(
+            "INSERT INTO schedules (source_id, interval_minutes, next_run_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(source_id) DO UPDATE SET interval_minutes = excluded.interval_minutes, next_run_at = excluded.next_run_at",
+            (source_id, payload.interval_minutes, next_run_at),
+        )
+        row = connection.execute("SELECT * FROM schedules WHERE source_id = ?", (source_id,)).fetchone()
+    return schedule_view(row)
+
+
+@app.delete("/api/sources/{source_id}/schedule", status_code=204)
+def clear_schedule(source_id: str) -> None:
+    source_or_404(source_id)
+    with db() as connection:
+        connection.execute("DELETE FROM schedules WHERE source_id = ?", (source_id,))
+
+
+@app.get("/api/schedules")
+def list_schedules() -> list[dict[str, Any]]:
+    with db() as connection:
+        rows = connection.execute("SELECT * FROM schedules ORDER BY next_run_at").fetchall()
+    return [schedule_view(row) for row in rows]
+
+
+def scheduler_tick(current: datetime | None = None) -> list[dict[str, Any]]:
+    """Run every source whose schedule is due. Returns one summary per run attempted."""
+    current = current or datetime.now(UTC)
+    with db() as connection:
+        due = connection.execute(
+            "SELECT schedules.*, sources.name FROM schedules JOIN sources ON sources.id = schedules.source_id WHERE next_run_at <= ?",
+            (current.isoformat(),),
+        ).fetchall()
+        # Book the next slot *before* running, so a failing collector is retried
+        # at the next interval rather than every poll.
+        for row in due:
+            connection.execute(
+                "UPDATE schedules SET next_run_at = ?, last_run_at = ? WHERE source_id = ?",
+                ((current + timedelta(minutes=row["interval_minutes"])).isoformat(), current.isoformat(), row["source_id"]),
+            )
+
+    summaries = []
+    for row in due:
+        error = None
+        try:
+            status = collect(source_or_404(row["source_id"]))["status"]
+        except HTTPException as exc:
+            status, error = "failed", str(exc.detail)
+        except Exception as exc:  # keep the scheduler alive whatever one collector does
+            status, error = "failed", f"{exc.__class__.__name__}: {exc}"
+        if error and row["last_status"] != "failed":  # alert once when runs start failing, not every time
+            notify.notify(f"⚠️ ScrapeGuard scheduled run failed for {row['name']}: {error[:500]}")
+        if error:
+            log.warning("Scheduled run for %s failed: %s", row["source_id"], error)
+        with db() as connection:
+            connection.execute(
+                "UPDATE schedules SET last_status = ?, last_error = ? WHERE source_id = ?", (status, error, row["source_id"])
+            )
+        summaries.append({"source_id": row["source_id"], "status": status, "error": error})
+    return summaries
+
+
+async def scheduler_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(scheduler_tick)
+        except Exception:
+            log.exception("Scheduler tick failed")
+        await asyncio.sleep(SCHEDULER_POLL_SECONDS)

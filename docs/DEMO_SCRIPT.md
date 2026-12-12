@@ -97,13 +97,16 @@ Before this step happened (explain what you already did, off camera or as
 narration): "Behind the scenes, we asked Bright Data's AI to heal this exact
 collector — not rebuild it, just fix the company-field extraction — using
 the same product flow ScrapeGuard triggers automatically, and approved the
-fix. What you're seeing ingested now is a real passing slice of that same
-live collector's output — every required field present, no fabricated data."
+fix. The full verification re-run kept failing on a Bright Data CLI polling
+error, so what you're seeing ingested now is a stand-in: the 196 records from
+the original real run where every required field is present. Nothing is
+fabricated, but it is a filtered subset, not a new post-heal run."
 
 Screen: `http://localhost:3000/incidents`, refresh.
 
-> "And now — the incident is resolved. Not by us manually fixing anything,
-> but because the next real run passed the contract. Look at the timeline —
+> "And now — the incident is resolved. ScrapeGuard closes an incident
+> automatically as soon as a run passes the contract — here, the clean
+> stand-in run. Look at the timeline —
 > it shows 'Contract violation detected' and then 'Recovery verified,' with
 > real timestamps."
 
