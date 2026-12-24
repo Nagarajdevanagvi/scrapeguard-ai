@@ -103,8 +103,9 @@ class FakeSettings(dict):
         value = self.get(key)
         return list(value) if value else []
 
-    def getint(self, key: str) -> int:
-        return int(self.get(key) or 0)
+    def getint(self, key: str, default: int = 0) -> int:
+        value = self.get(key, default)
+        return int(value if value is not None else default)
 
 
 class TestScrapyPipeline:
@@ -151,3 +152,49 @@ class TestScrapyPipeline:
         self.crawl(pipeline, good_records(7))
         assert pipeline.last_report.record_count == 7
         assert client.get("/api/dashboard").json()["stats"]["successfulRuns"] == 2
+
+
+class FakeSignals:
+    def __init__(self) -> None:
+        self.handlers: list = []
+
+    def connect(self, handler: Any, signal: Any) -> None:
+        self.handlers.append(handler)
+
+
+def fake_response(url: str, html: str, content_type: bytes = b"text/html; charset=utf-8") -> Any:
+    return SimpleNamespace(url=url, text=html, headers={b"Content-Type": content_type})
+
+
+class TestSnapshots:
+    def test_report_sends_pages_in_any_shape(self, client: TestClient) -> None:
+        seen: list = []
+
+        def capture(url: str, body: bytes, headers: dict, timeout: float) -> tuple[int, bytes]:
+            seen.append(json.loads(body))
+            return in_process(client)(url, body, headers, timeout)
+
+        sdk = ScrapeGuard("http://sg.test", transport=capture)
+        sdk.report("pages", good_records(5), pages=["<p>a</p>", ("https://x.test/2", "<p>b</p>"), {"url": "u3", "html": "<p>c</p>"}, "<p>dropped</p>"])
+        assert seen[0]["pages"] == [
+            {"url": None, "html": "<p>a</p>"},
+            {"url": "https://x.test/2", "html": "<p>b</p>"},
+            {"url": "u3", "html": "<p>c</p>"},
+        ]  # at most 3
+
+    def test_scrapy_pipeline_keeps_first_html_pages(self, client: TestClient) -> None:
+        pytest.importorskip("scrapy")
+        crawler = SimpleNamespace(settings=FakeSettings(SCRAPEGUARD_URL="http://sg.test"), signals=FakeSignals(), spider=SimpleNamespace(name="s1"))
+        pipeline = ScrapeGuardPipeline.from_crawler(crawler)
+        pipeline.client.transport = in_process(client)
+        pipeline.open_spider()
+        on_response = crawler.signals.handlers[0]
+        on_response(fake_response("https://x.test/feed.json", "{}", b"application/json"))  # not HTML: skipped
+        for i in range(4):
+            on_response(fake_response(f"https://x.test/p{i}", f"<html>{i}</html>"))
+        assert [page["url"] for page in pipeline.pages] == ["https://x.test/p0", "https://x.test/p1"]
+
+    def test_snapshots_can_be_turned_off(self) -> None:
+        crawler = SimpleNamespace(settings=FakeSettings(SCRAPEGUARD_SNAPSHOT_PAGES=0), signals=FakeSignals())
+        ScrapeGuardPipeline.from_crawler(crawler)
+        assert crawler.signals.handlers == []

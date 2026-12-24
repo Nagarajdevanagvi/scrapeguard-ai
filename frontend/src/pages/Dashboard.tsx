@@ -7,6 +7,7 @@ import { FieldQuality } from '../components/dashboard/FieldQuality';
 import { RecentEvents } from '../components/dashboard/RecentEvents';
 import { LoadingState } from '../components/ui/LoadingState';
 import { mockRecentEvents } from '../data/mockData';
+import { live } from '../services/api';
 import {
   Briefcase,
   Building2,
@@ -35,6 +36,27 @@ export const Dashboard: React.FC = () => {
       setStats(data.stats);
       setFieldQualities(data.fieldQualities);
       setScraper(data.primaryScraper);
+      try {
+        const incidents = await live.incidents();
+        const recent: TimelineEvent[] = incidents
+          .flatMap((incident) =>
+            incident.timeline.map((event) => ({
+              id: event.id,
+              timestamp: event.timestamp,
+              timeFormatted: event.timeFormatted,
+              type: (event.stage === 'recover' ? 'recovery' : event.stage === 'detect' ? 'degradation' : 'healing') as TimelineEvent['type'],
+              title: `${incident.source}: ${event.stage === 'recover' ? 'recovered' : event.stage === 'detect' ? 'problem detected' : event.title}`,
+              description: event.description,
+              incidentId: incident.id,
+              collectorId: incident.collectorId,
+            }))
+          )
+          .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+          .slice(0, 5);
+        setEvents(recent);
+      } catch {
+        // offline: keep the labelled demo events
+      }
     } finally {
       setLoading(false);
       setIsRefreshing(false);
@@ -63,12 +85,14 @@ export const Dashboard: React.FC = () => {
             <h1 className="text-2xl sm:text-3xl font-extrabold font-mono tracking-tight text-white">
               ScrapeGuard AI
             </h1>
-            <Badge variant="success" dot size="md" className="font-bold">
-              SYSTEM HEALTHY
+            <Badge variant={stats.systemStatus === 'healthy' ? 'success' : 'warning'} dot size="md" className="font-bold">
+              {stats.systemStatus === 'healthy'
+                ? 'SYSTEM HEALTHY'
+                : `DEGRADED · ${stats.openIncidentsCount} OPEN INCIDENT${stats.openIncidentsCount === 1 ? '' : 'S'}`}
             </Badge>
           </div>
           <p className="text-xs sm:text-sm text-slate-400 font-mono">
-            Self-healing web intelligence. Continuous contract monitoring on public web data pipelines.
+            One data-quality checkpoint for every scraper. Catches wrong data, not just failed runs.
           </p>
         </div>
 
@@ -97,9 +121,7 @@ export const Dashboard: React.FC = () => {
         <StatCard
           label="Jobs Tracked"
           value={stats.jobsTracked}
-          trend={stats.jobsTrackedTrend}
-          trendLabel="vs last week"
-          supportingText="+248 added today"
+          supportingText="Distinct listings across all sources"
           icon={Briefcase}
           iconColor="text-cyan-400"
         />
@@ -107,9 +129,7 @@ export const Dashboard: React.FC = () => {
         <StatCard
           label="Companies"
           value={stats.companiesCount}
-          trend={stats.companiesTrend}
-          trendLabel="verified employers"
-          supportingText="Across 6 tech hubs"
+          supportingText="Distinct company names"
           icon={Building2}
           iconColor="text-sky-400"
         />
@@ -118,8 +138,9 @@ export const Dashboard: React.FC = () => {
           label="Pipeline Health"
           value={`${stats.pipelineHealth}%`}
           trend={stats.pipelineHealthTrend}
-          trendLabel="SLA compliance"
-          supportingText="Optimal extraction"
+          trendLabel="vs previous run"
+          isPositive={stats.pipelineHealthTrend >= 0}
+          supportingText={stats.pipelineHealth >= 90 ? 'Latest run passes' : 'Latest run below 90%'}
           icon={Activity}
           iconColor="text-emerald-400"
         />
@@ -127,7 +148,7 @@ export const Dashboard: React.FC = () => {
         <StatCard
           label="Successful Runs"
           value={stats.successfulRuns}
-          supportingText="100% completion rate"
+          supportingText={`${stats.successfulRunsToday} today · ${stats.resolvedIncidentsToday} resolved today`}
           icon={CheckCircle2}
           iconColor="text-indigo-400"
         />
@@ -138,10 +159,10 @@ export const Dashboard: React.FC = () => {
         <div className="flex items-center justify-between">
           <h2 className="text-xs font-mono font-bold text-slate-300 uppercase tracking-wider flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-cyan-400" />
-            <span>PRIMARY COLLECTOR HEALTH & INGESTION TELEMETRY</span>
+            <span>LATEST SOURCE HEALTH</span>
           </h2>
           <span className="text-[11px] font-mono text-slate-400">
-            Powered by Bright Data Scraper Studio
+            Most recently updated source
           </span>
         </div>
 

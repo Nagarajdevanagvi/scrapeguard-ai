@@ -31,6 +31,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, HttpUrl
 
 from backend.app import notify
+from backend.app.suggest import suggest_selectors
 
 log = logging.getLogger("scrapeguard")
 
@@ -114,6 +115,10 @@ def init_db() -> None:
               id TEXT PRIMARY KEY, incident_id TEXT NOT NULL, stage TEXT NOT NULL,
               message TEXT NOT NULL, created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS snapshots (
+              id TEXT PRIMARY KEY, run_id TEXT NOT NULL, source_id TEXT NOT NULL,
+              url TEXT, html TEXT NOT NULL, created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS schedules (
               source_id TEXT PRIMARY KEY, interval_minutes INTEGER NOT NULL, next_run_at TEXT NOT NULL,
               last_run_at TEXT, last_status TEXT, last_error TEXT,
@@ -133,12 +138,22 @@ class SourceCreate(BaseModel):
 
 
 TOOL_PATTERN = r"^[a-z0-9][a-z0-9_.-]{0,39}$"
+MAX_SNAPSHOT_PAGES = 3
+MAX_SNAPSHOT_CHARS = 2_000_000
+SNAPSHOT_RUNS_KEPT = 10  # per source
+
+
+class PageSnapshot(BaseModel):
+    """Raw HTML of a page the scraper fetched, used to suggest selector fixes."""
+    url: str | None = Field(default=None, max_length=2000)
+    html: str = Field(max_length=MAX_SNAPSHOT_CHARS)
 
 
 class IngestPayload(BaseModel):
     records: list[dict[str, Any]]
     raw_payload: Any | None = None
     tool: str | None = Field(default=None, pattern=TOOL_PATTERN, description="Which scraper produced the data, e.g. scrapy, playwright, apify")
+    pages: list[PageSnapshot] = Field(default_factory=list, max_length=MAX_SNAPSHOT_PAGES)
 
 
 class ReportPayload(BaseModel):
@@ -149,6 +164,7 @@ class ReportPayload(BaseModel):
     target_url: HttpUrl | None = None
     required_fields: list[str] | None = None
     min_records: int | None = Field(default=None, ge=1, le=100000)
+    pages: list[PageSnapshot] = Field(default_factory=list, max_length=MAX_SNAPSHOT_PAGES)
 
 
 class BrightDataCommand(BaseModel):
@@ -288,8 +304,10 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             await task
 
 
-app = FastAPI(title="ScrapeGuard AI API", version="0.1.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000"], allow_methods=["*"], allow_headers=["*"])
+app = FastAPI(title="ScrapeGuard AI API", version="0.2.0", lifespan=lifespan)
+# Dashboard origins allowed to call the API (comma-separated), e.g. https://scrapeguard.example.com
+CORS_ORIGINS = [origin.strip() for origin in os.getenv("SCRAPEGUARD_CORS_ORIGINS", "http://localhost:3000").split(",") if origin.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 
 API_KEY_HEADER = "X-ScrapeGuard-Key"
 READ_ONLY_METHODS = {"GET", "HEAD", "OPTIONS"}
@@ -355,7 +373,7 @@ def report(payload: ReportPayload) -> dict[str, Any]:
     source_id, created = find_or_create_source(
         payload.source, str(payload.target_url) if payload.target_url else None, payload.required_fields, payload.min_records
     )
-    result = ingest(source_id, IngestPayload(records=payload.records, tool=payload.tool))
+    result = ingest(source_id, IngestPayload(records=payload.records, tool=payload.tool, pages=payload.pages))
     return {"source_id": source_id, "source_created": created, **result}
 
 
@@ -384,6 +402,17 @@ def ingest(source_id: str, payload: IngestPayload) -> dict[str, Any]:
         for raw, job in zip(payload.records, contract["normalized"]):
             connection.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (f"job_{uuid.uuid4().hex[:12]}", source_id, run_id, job["title"], job["company"], job["location"], job["description"], json.dumps(job["skills"] or []), job["salary"], job["employment_type"], job["source_url"], json.dumps(raw), completed_at))
         connection.execute("UPDATE sources SET status = ?, updated_at = ? WHERE id = ?", (status, completed_at, source_id))
+        for page in payload.pages:
+            connection.execute(
+                "INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?)",
+                (f"snap_{uuid.uuid4().hex[:10]}", run_id, source_id, page.url, page.html, completed_at),
+            )
+        if payload.pages:  # keep snapshots for the source's most recent runs only
+            connection.execute(
+                "DELETE FROM snapshots WHERE source_id = ? AND run_id NOT IN "
+                "(SELECT id FROM runs WHERE source_id = ? ORDER BY completed_at DESC LIMIT ?)",
+                (source_id, source_id, SNAPSHOT_RUNS_KEPT),
+            )
         incident = None
         resolved_incidents: list[str] = []
         alerts: list[str] = []
@@ -504,7 +533,7 @@ def dashboard() -> dict[str, Any]:
         history = source_history(connection, source["id"]) if source else []
     validation = json.loads(latest["validation"]) if latest else {"field_quality": {}}
     field_qualities = [
-        {"name": field.replace("_", " ").title(), "key": "job_title" if field == "title" else field, "percentage": percentage, "expectedType": "string", "nullCount": 0, "totalRecords": latest["record_count"] if latest else 0, "status": "optimal" if percentage >= 90 else "warning" if percentage >= 70 else "critical"}
+        {"name": field.replace("_", " ").title(), "key": "job_title" if field == "title" else field, "percentage": percentage, "expectedType": "string", "nullCount": round((100 - percentage) / 100 * latest["record_count"]) if latest else 0, "totalRecords": latest["record_count"] if latest else 0, "status": "optimal" if percentage >= 90 else "warning" if percentage >= 70 else "critical"}
         for field, percentage in validation.get("field_quality", {}).items()
     ]
     health_score = latest["health_score"] if latest else 0
@@ -635,8 +664,10 @@ def event_to_view(event: sqlite3.Row) -> dict[str, Any]:
 
 def incident_to_view(row: sqlite3.Row, source: sqlite3.Row | None, record_count: int, events: list[sqlite3.Row]) -> dict[str, Any]:
     required_fields = json.loads(source["required_fields"]) if source else []
-    affected_fields = [field for field in required_fields if field in row["diagnosis"]]
+    known_fields = list(dict.fromkeys([*required_fields, *JOB_COLUMNS, "skills"]))
+    affected_fields = [field for field in known_fields if re.search(rf"\b{re.escape(field)} (completeness|coverage)", row["diagnosis"])]
     is_resolved = row["status"] == "resolved"
+    bright_data = bool(source and source["collector_id"])
     return {
         "id": row["id"],
         "title": row["title"],
@@ -654,11 +685,14 @@ def incident_to_view(row: sqlite3.Row, source: sqlite3.Row | None, record_count:
         "recordsAffected": record_count,
         "rootCause": row["diagnosis"],
         "repairSummary": (
-            f"Bright Data healed collector {source['collector_id']} and the recovered data now passes the {source['name']} contract."
-            if is_resolved and source
-            else "Awaiting Bright Data heal and a verified re-run before this incident can close."
+            (f"A later run of collector {source['collector_id']} passed the {source['name']} contract." if bright_data
+             else f"A later run passed the {source['name'] if source else ''} contract.")
+            if is_resolved
+            else ("Awaiting a Bright Data heal and a passing re-run." if bright_data
+                  else "Awaiting a passing run. See suggested selector fixes.")
         ),
-        "recoveryStatus": "Auto-healed via Bright Data" if is_resolved else row["status"].replace("_", " ").title(),
+        "recoveryStatus": "Recovered" if is_resolved else row["status"].replace("_", " ").title(),
+        "tool": "brightdata" if bright_data else "custom",
         "timeline": [event_to_view(event) for event in events],
     }
 
@@ -860,3 +894,91 @@ def apify_webhook(source: str, event: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(502, f"Could not download Apify dataset {dataset_id}: {exc.__class__.__name__}") from exc
     result = ingest(source_id, IngestPayload(records=items, tool="apify"))
     return {"source_id": source_id, "source_created": created, "apify_run_id": run.get("id"), **result}
+
+
+# --- Fix suggestions for any scraper --------------------------------------
+
+JOB_COLUMNS = ("title", "company", "location", "description", "salary", "employment_type", "source_url")
+KNOWN_VALUES_LIMIT = 500
+
+
+def broken_fields(validation: dict[str, Any], baseline: dict[str, Any]) -> list[str]:
+    """Fields that fail the contract, or whose coverage collapsed compared with the last healthy run."""
+    broken = [name for name, quality in validation.get("field_quality", {}).items() if quality < 90]
+    usual = baseline.get("field_coverage", {})
+    for name, current in validation.get("field_coverage", {}).items():
+        if name not in broken and usual.get(name, 0) >= FIELD_BASELINE_MIN and current <= usual[name] - FIELD_DROP_POINTS:
+            broken.append(name)
+    return broken
+
+
+@app.get("/api/incidents/{incident_id}/suggestions")
+def incident_suggestions(incident_id: str) -> dict[str, Any]:
+    """Suggest new selectors for the incident's broken fields, learned from the last healthy run.
+
+    Needs page snapshots from a failing run (send `pages` when reporting) and an
+    earlier healthy run whose listings overlap with the failing page.
+    """
+    with db() as connection:
+        incident = connection.execute("SELECT * FROM incidents WHERE id = ?", (incident_id,)).fetchone()
+        if not incident:
+            raise HTTPException(404, "Incident not found")
+        failing = connection.execute(
+            "SELECT runs.* FROM runs WHERE source_id = ? AND status = 'degraded' AND completed_at >= ? "
+            "AND EXISTS (SELECT 1 FROM snapshots WHERE snapshots.run_id = runs.id) ORDER BY completed_at DESC LIMIT 1",
+            (incident["source_id"], incident["created_at"]),
+        ).fetchone()
+        healthy = connection.execute(
+            "SELECT * FROM runs WHERE source_id = ? AND status = 'healthy' AND completed_at < ? ORDER BY completed_at DESC LIMIT 1",
+            (incident["source_id"], incident["created_at"]),
+        ).fetchone()
+        if not failing:
+            return {"incident_id": incident_id, "suggestions": [], "unresolved": [],
+                    "note": "No page snapshot from a failing run yet. Send `pages` with your report (the Scrapy pipeline does this automatically)."}
+        if not healthy:
+            return {"incident_id": incident_id, "run_id": failing["id"], "suggestions": [], "unresolved": [],
+                    "note": "No earlier healthy run to learn correct values from."}
+        fields = broken_fields(json.loads(failing["validation"]), json.loads(healthy["validation"]))
+        pages = [row["html"] for row in connection.execute("SELECT html FROM snapshots WHERE run_id = ?", (failing["id"],))]
+        known: dict[str, list[Any]] = {}
+        for name in fields:
+            if name in JOB_COLUMNS:
+                rows = connection.execute(
+                    f"SELECT DISTINCT {name} AS value FROM jobs WHERE run_id = ? AND {name} IS NOT NULL LIMIT ?",  # name is from a fixed allowlist
+                    (healthy["id"], KNOWN_VALUES_LIMIT),
+                ).fetchall()
+                known[name] = [row["value"] for row in rows]
+            else:
+                rows = connection.execute("SELECT raw_record FROM jobs WHERE run_id = ? LIMIT ?", (healthy["id"], KNOWN_VALUES_LIMIT)).fetchall()
+                known[name] = [json.loads(row["raw_record"]).get(name) for row in rows]
+
+    found = suggest_selectors(pages, known)
+    return {
+        "incident_id": incident_id,
+        "run_id": failing["id"],
+        "learned_from_run_id": healthy["id"],
+        "suggestions": [{"field": name, **found[name]} for name in fields if found.get(name)],
+        "unresolved": [name for name in fields if not found.get(name)],
+        "note": "Selectors use Scrapy/Parsel syntax. Check them before changing your scraper.",
+    }
+
+
+# --- System status for the dashboard -------------------------------------
+
+
+@app.get("/api/system")
+def system_status() -> dict[str, Any]:
+    """What is configured on this server. Never returns secret values."""
+    with db() as connection:
+        schedules = connection.execute("SELECT COUNT(*) AS n FROM schedules").fetchone()["n"]
+        sources = connection.execute("SELECT COUNT(*) AS n FROM sources").fetchone()["n"]
+    return {
+        "version": app.version,
+        "alerts": {name: name in notify.configured_channels() for name in notify.CHANNELS},
+        "apiKeyRequired": bool(os.getenv("SCRAPEGUARD_API_KEY", "").strip()),
+        "schedulerRunning": os.getenv("SCRAPEGUARD_SCHEDULER", "on").lower() != "off",
+        "schedulerPollSeconds": SCHEDULER_POLL_SECONDS,
+        "apifyConfigured": bool(os.getenv("APIFY_TOKEN", "").strip()),
+        "sources": sources,
+        "schedules": schedules,
+    }

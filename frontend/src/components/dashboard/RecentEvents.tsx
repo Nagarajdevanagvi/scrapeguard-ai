@@ -70,6 +70,7 @@ export const RecentEvents: React.FC<RecentEventsProps> = ({ events }) => {
         </CardHeader>
 
         <div className="relative pl-6 space-y-5 before:absolute before:left-2 before:top-2 before:bottom-2 before:w-px before:bg-slate-800 pt-1">
+          {events.length === 0 && <p className="text-xs text-slate-500 font-mono">Nothing has gone wrong yet.</p>}
           {events.map((event) => (
             <div key={event.id} className="relative group">
               {/* Timeline marker node */}
@@ -105,9 +106,11 @@ export const RecentEvents: React.FC<RecentEventsProps> = ({ events }) => {
                       <span>View Incident {event.incidentId}</span>
                       <ArrowRight className="w-3 h-3" />
                     </button>
-                    <span className="text-[10px] text-slate-400 font-mono">
-                      Collector: {event.collectorId}
-                    </span>
+                    {event.collectorId && event.collectorId !== 'pending' && (
+                      <span className="text-[10px] text-slate-400 font-mono">
+                        Collector: {event.collectorId}
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
@@ -118,7 +121,7 @@ export const RecentEvents: React.FC<RecentEventsProps> = ({ events }) => {
 
       <div className="mt-6 pt-4 border-t border-slate-800/80 -mx-5 -mb-5 p-4 bg-slate-950/50 rounded-b-xl flex items-center justify-between">
         <span className="text-xs font-mono text-slate-400">
-          Last anomaly resolved 12m ago
+          {events.length ? `${events.length} most recent events` : 'No incidents yet'}
         </span>
         <Button
           variant="primary"

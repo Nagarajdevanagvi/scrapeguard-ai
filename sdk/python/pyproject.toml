@@ -4,11 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scrapeguard"
-version = "0.1.0"
+version = "0.2.0"
 description = "Send scraper results to ScrapeGuard AI: one data-quality checkpoint for every scraper."
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT" }
 authors = [{ name = "Nagaraj Totappa Devanagavi" }]
 keywords = ["web scraping", "data quality", "monitoring", "scrapy", "playwright"]
 classifiers = [

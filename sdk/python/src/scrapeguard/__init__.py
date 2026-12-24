@@ -13,4 +13,4 @@ from __future__ import annotations
 from scrapeguard.client import Report, ScrapeGuard, ScrapeGuardError, report
 
 __all__ = ["Report", "ScrapeGuard", "ScrapeGuardError", "report"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

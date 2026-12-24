@@ -1,3 +1,4 @@
+import { formatWhen } from '../../lib/utils';
 import React from 'react';
 import { Card } from '../ui/Card';
 import { Badge } from '../ui/Badge';
@@ -29,15 +30,20 @@ export const HealthOverview: React.FC<HealthOverviewProps> = ({
             <h2 className="text-lg font-bold font-mono text-white tracking-tight">
               {scraper.name}
             </h2>
-            <Badge variant="success" dot size="sm">
+            <Badge variant={scraper.status === 'healthy' ? 'success' : 'warning'} dot size="sm">
               {scraper.status.toUpperCase()}
             </Badge>
-            <span className="text-xs font-mono text-slate-400 bg-slate-800/80 px-2 py-0.5 rounded border border-slate-700/60">
-              Collector: {scraper.collectorId}
-            </span>
+            {scraper.collectorId && scraper.collectorId !== 'pending' && (
+              <span className="text-xs font-mono text-slate-400 bg-slate-800/80 px-2 py-0.5 rounded border border-slate-700/60">
+                Collector: {scraper.collectorId}
+              </span>
+            )}
           </div>
           <p className="text-xs text-slate-400 font-mono">
-            Target Domain: <span className="text-slate-300 font-medium">{scraper.targetDomain}</span> • Proxy Network: <span className="text-slate-300">{scraper.proxyNetwork}</span>
+            Tool: <span className="text-slate-300">{scraper.proxyNetwork}</span>
+            {scraper.targetDomain && scraper.targetDomain !== 'not set' && (
+              <> • Target: <span className="text-slate-300 font-medium">{scraper.targetDomain}</span></>
+            )}
           </p>
         </div>
 
@@ -69,10 +75,10 @@ export const HealthOverview: React.FC<HealthOverviewProps> = ({
             <Radio className="w-3 h-3 text-cyan-400 animate-pulse" />
             Extraction Health
           </div>
-          <div className="text-xl font-bold font-mono text-emerald-400">
+          <div className={`text-xl font-bold font-mono ${scraper.healthScore >= 90 ? 'text-emerald-400' : 'text-amber-300'}`}>
             {scraper.healthScore}%
           </div>
-          <div className="text-[10px] text-slate-400">Optimal SLA threshold</div>
+          <div className="text-[10px] text-slate-400">Latest run</div>
         </div>
 
         <div className="p-3.5 rounded-lg bg-slate-950/60 border border-slate-800/80 space-y-1">
@@ -81,9 +87,9 @@ export const HealthOverview: React.FC<HealthOverviewProps> = ({
             Last Run
           </div>
           <div className="text-xl font-bold font-mono text-slate-100">
-            {scraper.lastRunTime}
+            {formatWhen(scraper.lastRunTime)}
           </div>
-          <div className="text-[10px] text-slate-400">Automated cron cycle</div>
+          <div className="text-[10px] text-slate-400">Local time</div>
         </div>
 
         <div className="p-3.5 rounded-lg bg-slate-950/60 border border-slate-800/80 space-y-1">
@@ -94,18 +100,18 @@ export const HealthOverview: React.FC<HealthOverviewProps> = ({
           <div className="text-xl font-bold font-mono text-cyan-400">
             {scraper.lastRunRecords}
           </div>
-          <div className="text-[10px] text-slate-400">100% schema matched</div>
+          <div className="text-[10px] text-slate-400">Records in latest run</div>
         </div>
 
         <div className="p-3.5 rounded-lg bg-slate-950/60 border border-slate-800/80 space-y-1">
           <div className="text-[11px] font-mono text-slate-400 flex items-center gap-1.5">
             <Gauge className="w-3 h-3 text-amber-400" />
-            Avg Latency
+            Success Rate
           </div>
           <div className="text-xl font-bold font-mono text-slate-100">
-            {scraper.avgLatencySeconds}s
+            {scraper.successRate}%
           </div>
-          <div className="text-[10px] text-emerald-400 font-mono">99.8% Success Rate</div>
+          <div className="text-[10px] text-slate-400">Of the last {scraper.metricsHistory.length} runs</div>
         </div>
       </div>
 
@@ -113,10 +119,10 @@ export const HealthOverview: React.FC<HealthOverviewProps> = ({
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <h3 className="text-xs font-mono font-semibold tracking-wider text-slate-300 uppercase flex items-center gap-2">
-            <span>24-Hour Extraction Quality & Recovery Telemetry</span>
+            <span>Health across recent runs</span>
           </h3>
           <span className="text-[11px] font-mono text-slate-400">
-            Showing self-healing recovery at 11:02
+            {scraper.metricsHistory.length} runs, oldest first
           </span>
         </div>
         <HealthChart data={scraper.metricsHistory} height={220} />

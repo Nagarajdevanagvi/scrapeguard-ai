@@ -133,3 +133,39 @@ class TestApify:
         response = self.post(client, apify_event())
         assert response.status_code == 409
         assert "APIFY_TOKEN" in response.json()["detail"]
+
+
+class TestSystemStatus:
+    def test_reports_configuration_without_secrets(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SCRAPEGUARD_SLACK_WEBHOOK_URL", "https://hooks.slack.test/secret-path")
+        monkeypatch.setenv("APIFY_TOKEN", "apify_api_secret")
+        body = client.get("/api/system").json()
+        assert body["alerts"] == {"slack": True, "discord": False}
+        assert body["apifyConfigured"] is True
+        assert body["apiKeyRequired"] is False
+        assert "secret" not in str(body)
+
+    def test_counts_sources_and_schedules(self, client: TestClient, source_id: str) -> None:
+        client.put(f"/api/sources/{source_id}/schedule", json={})
+        body = client.get("/api/system").json()
+        assert (body["sources"], body["schedules"]) == (1, 1)
+
+
+class TestHonestIncidentText:
+    def test_non_bright_data_incident_does_not_mention_bright_data(self, client: TestClient) -> None:
+        report(client, source="scrapy-src", tool="scrapy", records=good_records(10))
+        report(client, source="scrapy-src", tool="scrapy", records=records_missing_company(10, 6))
+        incident = client.get("/api/incidents").json()[0]
+        assert "Bright Data" not in incident["repairSummary"]
+        assert incident["affectedFields"] == ["company"]
+
+    def test_drift_fields_are_listed_as_affected(self, client: TestClient) -> None:
+        jobs = [dict(job, salary="10 LPA") for job in good_records(10)]
+        report(client, source="drift-src", records=jobs)
+        report(client, source="drift-src", records=good_records(10))  # salary vanished
+        assert client.get("/api/incidents").json()[0]["affectedFields"] == ["salary"]
+
+    def test_field_null_counts_are_real(self, client: TestClient) -> None:
+        report(client, source="nulls", records=records_missing_company(10, 4))
+        company = next(f for f in client.get("/api/dashboard").json()["fieldQualities"] if f["key"] == "company")
+        assert (company["nullCount"], company["totalRecords"]) == (4, 10)

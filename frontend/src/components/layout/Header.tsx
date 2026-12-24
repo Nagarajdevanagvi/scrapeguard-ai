@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { Badge } from '../ui/Badge';
 import { Button } from '../ui/Button';
+import { useLiveSummary } from '../../services/useLiveSummary';
 
 export interface HeaderProps {
   onToggleSidebar?: () => void;
@@ -21,6 +22,7 @@ export const Header: React.FC<HeaderProps> = ({ onToggleSidebar }) => {
   const navigate = useNavigate();
   const [searchQuery, setSearchQuery] = useState('');
   const [showNotifications, setShowNotifications] = useState(false);
+  const { stats } = useLiveSummary();
 
   const getPageTitle = (pathname: string) => {
     switch (pathname) {
@@ -33,7 +35,7 @@ export const Header: React.FC<HeaderProps> = ({ onToggleSidebar }) => {
       case '/incidents':
         return { title: 'Incidents & Triage', breadcrumb: 'Reliability' };
       case '/self-healing':
-        return { title: 'Self-Healing Center', breadcrumb: 'Autonomous Core' };
+        return { title: 'Self-Healing Center', breadcrumb: 'Recovery' };
       case '/settings':
         return { title: 'System Settings', breadcrumb: 'Configuration' };
       default:
@@ -97,14 +99,13 @@ export const Header: React.FC<HeaderProps> = ({ onToggleSidebar }) => {
           className="hidden sm:inline-flex text-cyan-300 border-cyan-500/30 hover:border-cyan-500/60 bg-cyan-950/20"
           leftIcon={<Zap className="w-3.5 h-3.5 text-cyan-400" />}
         >
-          Self-Healing Demo
+          Self-Healing
         </Button>
 
         {/* Collector Status Badge */}
         <div className="hidden xl:flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-[11px] font-mono">
-          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]" />
-          <span className="text-slate-300 font-medium">Cutshort Collector</span>
-          <Badge variant="success" size="sm">99.2%</Badge>
+          <span className="text-slate-300 font-medium">Latest run health</span>
+          <Badge variant={stats && stats.pipelineHealth >= 90 ? 'success' : 'warning'} size="sm">{stats ? `${stats.pipelineHealth}%` : '—'}</Badge>
         </div>
 
         {/* Notifications */}
@@ -165,14 +166,14 @@ export const Header: React.FC<HeaderProps> = ({ onToggleSidebar }) => {
         {/* User / Team Avatar */}
         <div className="flex items-center gap-2 pl-2 border-l border-slate-800">
           <div className="w-8 h-8 rounded-lg bg-gradient-to-tr from-cyan-600 to-indigo-600 flex items-center justify-center text-white text-xs font-bold font-mono shadow-sm">
-            WMD
+            SG
           </div>
           <div className="hidden sm:block text-left">
             <div className="text-xs font-semibold text-slate-200 leading-tight">
-              Scrape-Verse
+              ScrapeGuard AI
             </div>
             <div className="text-[10px] text-slate-400 font-mono leading-tight">
-              Bright Data Hackathon
+              Self-hosted
             </div>
           </div>
         </div>

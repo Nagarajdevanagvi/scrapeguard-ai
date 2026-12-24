@@ -1,0 +1,46 @@
+name: Release Python SDK
+
+# Publishes sdk/python to PyPI when a tag like sdk-v0.2.0 is pushed.
+# Uses PyPI "trusted publishing": no API token is stored in GitHub.
+# One-time setup on pypi.org: Account > Publishing > Add a pending publisher
+#   PyPI project name: scrapeguard
+#   Owner: Nagarajdevanagvi   Repository: scrapeguard-ai
+#   Workflow: release-sdk.yml  Environment: pypi
+
+on:
+  push:
+    tags: ["sdk-v*"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the tag matches the package version
+        run: |
+          tag="${GITHUB_REF_NAME#sdk-v}"
+          version=$(python -c "import tomllib;print(tomllib.load(open('sdk/python/pyproject.toml','rb'))['project']['version'])")
+          echo "tag=$tag package=$version"
+          test "$tag" = "$version"
+      - run: pip install build
+      - run: python -m build sdk/python --outdir dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write  # required for trusted publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

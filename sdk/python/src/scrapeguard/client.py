@@ -19,6 +19,20 @@ DEFAULT_URL = "http://localhost:8000"
 Transport = Callable[[str, bytes, "dict[str, str]", float], "tuple[int, bytes]"]
 
 
+MAX_PAGES = 3
+MAX_PAGE_CHARS = 1_900_000
+
+
+def to_page(page: Any) -> dict[str, Any]:
+    if isinstance(page, str):
+        url, html = None, page
+    elif isinstance(page, Mapping):
+        url, html = page.get("url"), page.get("html", "")
+    else:
+        url, html = page
+    return {"url": url, "html": str(html)[:MAX_PAGE_CHARS]}
+
+
 class ScrapeGuardError(Exception):
     """Raised only when the client was created with raise_on_error=True."""
 
@@ -97,8 +111,14 @@ class ScrapeGuard:
         target_url: Optional[str] = None,
         required_fields: Optional[list[str]] = None,
         min_records: Optional[int] = None,
+        pages: Optional[Iterable[Any]] = None,
     ) -> Optional[Report]:
-        """Send one run's records. The source is created on first use."""
+        """Send one run's records. The source is created on first use.
+
+        pages: optional HTML of up to 3 pages the scraper fetched, as strings,
+        (url, html) tuples or {"url", "html"} dicts. If a field breaks later,
+        ScrapeGuard uses them to suggest a new selector.
+        """
         body: dict[str, Any] = {"source": source, "records": [to_plain(r) for r in records], "tool": tool}
         if target_url:
             body["target_url"] = target_url
@@ -106,8 +126,10 @@ class ScrapeGuard:
             body["required_fields"] = list(required_fields)
         if min_records:
             body["min_records"] = int(min_records)
+        if pages:
+            body["pages"] = [to_page(page) for page in list(pages)[:MAX_PAGES]]
 
-        headers = {"Content-Type": "application/json", "User-Agent": "scrapeguard-python/0.1.0"}
+        headers = {"Content-Type": "application/json", "User-Agent": "scrapeguard-python/0.2.0"}
         if self.api_key:
             headers["X-ScrapeGuard-Key"] = self.api_key
         try:

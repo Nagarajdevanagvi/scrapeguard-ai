@@ -83,12 +83,12 @@ export const FieldQuality: React.FC<FieldQualityProps> = ({ fields }) => {
         </div>
       </div>
 
-      <div className="mt-6 pt-4 border-t border-slate-800/80 bg-slate-950/40 -mx-5 -mb-5 p-4 rounded-b-xl flex items-center justify-between text-xs font-mono text-slate-400">
+      <div className="mt-6 pt-4 border-t border-slate-800/80 bg-slate-950/40 -mx-5 -mb-5 p-4 rounded-b-xl flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-slate-400">
         <span className="flex items-center gap-1.5 text-slate-300">
           <span className="w-1.5 h-1.5 rounded-full bg-cyan-400" />
-          Autonomous Remediation Active
+          Required fields must be at least 90% filled
         </span>
-        <span className="text-[11px] text-cyan-400">Auto-heals below 90%</span>
+        <span className="text-[11px] text-cyan-400">Below that, an incident opens</span>
       </div>
     </Card>
   );
