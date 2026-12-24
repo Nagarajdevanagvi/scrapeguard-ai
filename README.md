@@ -173,8 +173,8 @@ ScrapeGuard: demo-jobs-board degraded: company completeness is 0.0% (minimum 90%
 salary coverage dropped from a usual 100% to 0.0%.
 ```
 
-Instructions are at the top of
-[`scrapy_jobs_spider.py`](examples/integrations/scrapy_jobs_spider.py).
+Step-by-step instructions, including a demo runner for recording a video,
+are in [`examples/integrations/README.md`](examples/integrations/README.md).
 
 ### Fix suggestions
 
