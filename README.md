@@ -6,7 +6,23 @@
 provider they use: Bright Data, Apify, Scrapy, Playwright or plain Python. It
 catches wrong data, not just failed runs, and keeps a record of every fix.
 
-Built for the [WeMakeDevs × Bright Data "Into the Scrape-Verse" Hackathon](https://www.wemakedevs.org/hackathons/scrape-verse).
+```bash
+pip install scrapeguard
+```
+
+## See it in action
+
+A real Scrapy spider crawls a job board. Then the site is redesigned: one CSS
+class is renamed. Scrapy still reports **"finished, 24 items"**, but
+ScrapeGuard catches that company and salary are suddenly empty, suggests the
+new selectors (24 of 24 matched), and resolves the incident once they're applied.
+
+![ScrapeGuard demo: Scrapy says finished, ScrapeGuard catches the broken fields, suggests the fix and resolves the incident](docs/media/scrapeguard-demo.gif)
+
+[Watch as video (MP4, 33 s)](docs/media/scrapeguard-demo.mp4) · Run it yourself:
+[`examples/integrations/`](examples/integrations/README.md)
+
+Started at the [WeMakeDevs × Bright Data "Into the Scrape-Verse" Hackathon](https://www.wemakedevs.org/hackathons/scrape-verse).
 
 ## The problem
 
