@@ -12,6 +12,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
+import { useLiveSummary, compactNumber } from '../../services/useLiveSummary';
 
 export interface SidebarProps {
   isOpen?: boolean;
@@ -19,19 +20,21 @@ export interface SidebarProps {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
+  const { online, stats, sources } = useLiveSummary();
+  const openIncidents = stats?.openIncidentsCount ?? 0;
   const navSections = [
     {
       label: 'OVERVIEW',
       items: [
         { name: 'Dashboard', path: '/', icon: LayoutDashboard },
-        { name: 'Job Intelligence', path: '/jobs', icon: Briefcase, badge: '12.4k' },
+        { name: 'Job Intelligence', path: '/jobs', icon: Briefcase, badge: stats ? compactNumber(stats.jobsTracked) : undefined },
       ],
     },
     {
       label: 'SCRAPER',
       items: [
         { name: 'Scraper Health', path: '/scrapers', icon: Activity },
-        { name: 'Incidents', path: '/incidents', icon: AlertTriangle, badge: '0 active' },
+        { name: 'Incidents', path: '/incidents', icon: AlertTriangle, badge: stats ? `${openIncidents} open` : undefined },
         { name: 'Self-Healing', path: '/self-healing', icon: Sparkles, highlight: true },
       ],
     },
@@ -86,11 +89,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
 
           <div className="mt-3.5 px-2.5 py-1.5 rounded-md bg-slate-900/90 border border-slate-800 flex items-center justify-between">
             <span className="text-[10px] font-mono text-slate-400 flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              Bright Data Studio
+              <span className={cn('w-1.5 h-1.5 rounded-full', online ? 'bg-emerald-400' : online === false ? 'bg-rose-400' : 'bg-slate-500')} />
+              {online ? 'API connected' : online === false ? 'API offline' : 'Connecting…'}
             </span>
             <span className="text-[10px] font-mono text-cyan-400 bg-cyan-950/60 px-1.5 py-0.5 rounded border border-cyan-800/40">
-              c_demo_cutshort
+              {sources} {sources === 1 ? 'source' : 'sources'}
             </span>
           </div>
         </div>
@@ -157,18 +160,20 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
               <span className="text-[10px] font-mono uppercase tracking-wider text-slate-300">
                 System Status
               </span>
-              <span className="flex items-center gap-1 text-[10px] font-mono font-medium text-emerald-400">
-                <Radio className="w-2.5 h-2.5 animate-pulse" />
-                HEALTHY
+              <span className={cn('flex items-center gap-1 text-[10px] font-mono font-medium', !online ? 'text-slate-400' : openIncidents ? 'text-amber-300' : 'text-emerald-400')}>
+                <Radio className={cn('w-2.5 h-2.5', online && 'animate-pulse')} />
+                {!online ? 'UNKNOWN' : openIncidents ? 'DEGRADED' : 'HEALTHY'}
               </span>
             </div>
             <div className="flex items-center gap-2 text-xs text-slate-300">
-              <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]" />
-              <span className="font-medium text-[11px]">All systems operational</span>
+              <span className={cn('h-2 w-2 rounded-full', !online ? 'bg-slate-500' : openIncidents ? 'bg-amber-400' : 'bg-emerald-400')} />
+              <span className="font-medium text-[11px]">
+                {!online ? 'Backend not reachable' : openIncidents ? `${openIncidents} open incident${openIncidents === 1 ? '' : 's'}` : 'All sources healthy'}
+              </span>
             </div>
             <div className="pt-1.5 border-t border-slate-800/80 flex items-center justify-between text-[10px] text-slate-400 font-mono">
-              <span>Pipeline SLA</span>
-              <span className="text-emerald-400 font-semibold">98.7%</span>
+              <span>Latest run health</span>
+              <span className="text-emerald-400 font-semibold">{stats ? `${stats.pipelineHealth}%` : '—'}</span>
             </div>
           </div>
         </div>

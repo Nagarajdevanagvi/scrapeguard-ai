@@ -20,11 +20,13 @@ export const HealthChart: React.FC<HealthChartProps> = ({
   data,
   height = 260,
 }) => {
+  // Plot by position so runs that share a minute (same timeLabel) don't collapse onto one point.
+  const points = data.map((point, index) => ({ ...point, position: index }));
   return (
     <div className="w-full" style={{ height }}>
       <ResponsiveContainer width="100%" height="100%">
         <AreaChart
-          data={data}
+          data={points}
           margin={{ top: 10, right: 10, left: -20, bottom: 0 }}
         >
           <defs>
@@ -45,7 +47,9 @@ export const HealthChart: React.FC<HealthChartProps> = ({
           />
 
           <XAxis
-            dataKey="timeLabel"
+            dataKey="position"
+            type="category"
+            tickFormatter={(position: number) => points[position]?.timeLabel ?? ''}
             stroke="#64748b"
             tick={{ fontSize: 10, fill: '#64748b', fontFamily: 'JetBrains Mono' }}
             axisLine={{ stroke: '#334155' }}

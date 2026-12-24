@@ -14,6 +14,9 @@ import {
   SystemSettings,
   HealingSession,
   JobFilterOptions,
+  IncidentSuggestions,
+  SystemStatus,
+  Schedule,
 } from '../types';
 import {
   mockDashboardStats,
@@ -38,6 +41,17 @@ async function getLive<T>(path: string): Promise<T> {
   if (!response.ok) throw new Error(`API request failed: ${response.status}`);
   return response.json() as Promise<T>;
 }
+
+export const API_BASE_URL = BASE_URL;
+
+/** Live-only calls: these throw when the backend is unreachable, so pages can show an honest offline state. */
+export const live = {
+  incidents: () => getLive<Incident[]>('/api/incidents'),
+  suggestions: (incidentId: string) => getLive<IncidentSuggestions>(`/api/incidents/${encodeURIComponent(incidentId)}/suggestions`),
+  system: () => getLive<SystemStatus>('/api/system'),
+  scrapers: () => getLive<Scraper[]>('/api/scrapers'),
+  schedules: () => getLive<Schedule[]>('/api/schedules'),
+};
 
 export const api = {
   /**

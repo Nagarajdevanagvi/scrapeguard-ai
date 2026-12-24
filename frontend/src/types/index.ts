@@ -218,3 +218,44 @@ export interface SystemSettings {
   backendApiUrl: string;
   pollingIntervalSeconds: number;
 }
+
+// ---- Live backend types (Weeks 5+) ----
+
+export interface SelectorSuggestion {
+  field: string;
+  selector: string;
+  matched_known_values: number;
+  elements_matching_known_values: number;
+  elements_with_selector: number;
+  confidence: 'high' | 'medium' | 'low';
+  examples: string[];
+}
+
+export interface IncidentSuggestions {
+  incident_id: string;
+  run_id?: string;
+  learned_from_run_id?: string;
+  suggestions: SelectorSuggestion[];
+  unresolved: string[];
+  note: string;
+}
+
+export interface SystemStatus {
+  version: string;
+  alerts: Record<string, boolean>;
+  apiKeyRequired: boolean;
+  schedulerRunning: boolean;
+  schedulerPollSeconds: number;
+  apifyConfigured: boolean;
+  sources: number;
+  schedules: number;
+}
+
+export interface Schedule {
+  source_id: string;
+  interval_minutes: number;
+  next_run_at: string;
+  last_run_at: string | null;
+  last_status: string | null;
+  last_error: string | null;
+}

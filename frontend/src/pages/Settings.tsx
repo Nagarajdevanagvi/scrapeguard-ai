@@ -1,301 +1,205 @@
-import React, { useState, useEffect } from 'react';
-import { api } from '../services/api';
-import { SystemSettings } from '../types';
-import { Card, CardHeader, CardTitle, CardDescription } from '../components/ui/Card';
+import React, { useEffect, useState } from 'react';
+import { live, API_BASE_URL } from '../services/api';
+import { Schedule, Scraper, SystemStatus } from '../types';
+import { Card } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
-import { Button } from '../components/ui/Button';
 import { LoadingState } from '../components/ui/LoadingState';
-import {
-  Settings as SettingsIcon,
-  Server,
-  ShieldCheck,
-  Bell,
-  Check,
-  RefreshCw,
-  Sparkles,
-  Sliders,
-  Database,
-  ExternalLink,
-} from 'lucide-react';
+import { cn } from '../lib/utils';
+import { Bell, KeyRound, CalendarClock, Plug, WifiOff, Copy, Check, Database } from 'lucide-react';
+
+type Snippet = { id: string; label: string; code: string };
+
+function snippets(base: string): Snippet[] {
+  return [
+    {
+      id: 'python',
+      label: 'Python',
+      code: `pip install ./sdk/python   # PyPI: pip install scrapeguard
+
+export SCRAPEGUARD_URL=${base}
+export SCRAPEGUARD_API_KEY=...        # if the server requires one
+
+from scrapeguard import report
+report("naukri-jobs", jobs, tool="playwright", pages=[(url, html)])`,
+    },
+    {
+      id: 'scrapy',
+      label: 'Scrapy',
+      code: `# settings.py (no spider changes)
+ITEM_PIPELINES = {"scrapeguard.scrapy_pipeline.ScrapeGuardPipeline": 900}
+SCRAPEGUARD_URL = "${base}"
+SCRAPEGUARD_API_KEY = "..."           # if the server requires one
+SCRAPEGUARD_SOURCE = "naukri-jobs"    # optional, defaults to the spider name`,
+    },
+    {
+      id: 'apify',
+      label: 'Apify',
+      code: `Apify Console > your Actor > Integrations > Webhook
+URL:      ${base}/api/integrations/apify?source=<source name>
+Events:   ACTOR.RUN.SUCCEEDED (+ FAILED, TIMED_OUT, ABORTED)
+Headers:  {"X-ScrapeGuard-Key": "<SCRAPEGUARD_API_KEY>"}
+
+Server needs APIFY_TOKEN to download the run's dataset.`,
+    },
+    {
+      id: 'http',
+      label: 'Any language',
+      code: `curl -X POST ${base}/api/ingest \\
+  -H 'Content-Type: application/json' \\
+  -H "X-ScrapeGuard-Key: $SCRAPEGUARD_API_KEY" \\
+  -d '{"source": "naukri-jobs", "tool": "node", "records": [{"title": "...", "company": "..."}]}'`,
+    },
+  ];
+}
+
+const StatusCard: React.FC<{ icon: React.ElementType; title: string; ok: boolean; value: string; hint: string }> = ({ icon: Icon, title, ok, value, hint }) => (
+  <Card className="space-y-2">
+    <div className="flex items-center justify-between">
+      <span className="text-xs text-slate-400 flex items-center gap-2">
+        <Icon className="w-4 h-4 text-cyan-400" /> {title}
+      </span>
+      <Badge variant={ok ? 'success' : 'warning'} dot>{ok ? 'on' : 'off'}</Badge>
+    </div>
+    <div className="text-sm text-white font-mono">{value}</div>
+    <p className="text-[11px] text-slate-500 font-mono leading-relaxed">{hint}</p>
+  </Card>
+);
+
+function when(iso: string | null): string {
+  if (!iso) return '—';
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
+}
 
 export const Settings: React.FC = () => {
-  const [settings, setSettings] = useState<SystemSettings | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [isSaving, setIsSaving] = useState(false);
-  const [saveSuccess, setSaveSuccess] = useState(false);
-  const [backendCheck, setBackendCheck] = useState<{ status: 'mock' | 'connected'; url: string } | null>(null);
-  const [isCheckingBackend, setIsCheckingBackend] = useState(false);
+  const [system, setSystem] = useState<SystemStatus | null>(null);
+  const [scrapers, setScrapers] = useState<Scraper[]>([]);
+  const [schedules, setSchedules] = useState<Record<string, Schedule>>({});
+  const [offline, setOffline] = useState(false);
+  const [tab, setTab] = useState('python');
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    const fetchSettings = async () => {
-      try {
-        const data = await api.getSettings();
-        setSettings(data);
-      } finally {
-        setLoading(false);
-      }
-    };
-    fetchSettings();
+    Promise.all([live.system(), live.scrapers(), live.schedules()])
+      .then(([sys, rows, sched]) => {
+        setSystem(sys);
+        setScrapers(rows);
+        setSchedules(Object.fromEntries(sched.map((s) => [s.source_id, s])));
+      })
+      .catch(() => setOffline(true));
   }, []);
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!settings) return;
-    setIsSaving(true);
-    try {
-      const updated = await api.updateSettings(settings);
-      setSettings(updated);
-      setSaveSuccess(true);
-      setTimeout(() => setSaveSuccess(false), 2500);
-    } finally {
-      setIsSaving(false);
-    }
-  };
+  const allSnippets = snippets(API_BASE_URL);
+  const snippet = allSnippets.find((s) => s.id === tab) ?? allSnippets[0];
 
-  const handleTestBackend = async () => {
-    setIsCheckingBackend(true);
-    try {
-      const res = await api.checkBackendHealth();
-      setBackendCheck(res);
-    } finally {
-      setIsCheckingBackend(false);
-    }
-  };
+  if (!system && !offline) return <LoadingState label="Reading server configuration..." />;
 
-  if (loading || !settings) {
-    return <LoadingState label="Loading pipeline configuration..." />;
-  }
+  const channels = system ? Object.entries(system.alerts).filter(([, on]) => on).map(([name]) => name) : [];
 
   return (
-    <div className="space-y-8 max-w-4xl mx-auto animate-in fade-in duration-200">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-2 border-b border-slate-800/60">
-        <div className="space-y-1">
-          <div className="flex items-center gap-3">
-            <h1 className="text-2xl font-bold font-mono tracking-tight text-white flex items-center gap-2">
-              <SettingsIcon className="w-5 h-5 text-cyan-400" />
-              <span>System Settings</span>
-            </h1>
-            <Badge variant="default" size="sm">
-              Configuration v2.4
-            </Badge>
-          </div>
-          <p className="text-xs sm:text-sm text-slate-400 font-mono">
-            Pipeline parameters, autonomous remediation triggers, and FastAPI backend connectors.
-          </p>
-        </div>
-
-        <Button
-          variant="primary"
-          size="sm"
-          onClick={handleSave}
-          isLoading={isSaving}
-          leftIcon={saveSuccess ? <Check className="w-3.5 h-3.5" /> : undefined}
-        >
-          {saveSuccess ? 'Changes Saved' : 'Save Changes'}
-        </Button>
+    <div className="space-y-8 animate-in fade-in duration-200">
+      <div className="space-y-1 pb-2 border-b border-slate-800/60">
+        <h1 className="text-2xl font-bold font-mono tracking-tight text-white">Settings & integrations</h1>
+        <p className="text-xs sm:text-sm text-slate-400 font-mono">
+          What this ScrapeGuard server is configured to do. Values are set with environment variables (see .env.example).
+        </p>
       </div>
 
-      <form onSubmit={handleSave} className="space-y-6">
-        {/* Project Section */}
+      {offline && (
+        <div className="flex items-center gap-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-200 font-mono">
+          <WifiOff className="w-4 h-4 shrink-0" />
+          Backend not reachable at {API_BASE_URL}. Start it with: uvicorn backend.app.main:app --port 8000
+        </div>
+      )}
+
+      {system && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          <StatusCard icon={Bell} title="Alerts" ok={channels.length > 0} value={channels.length ? channels.join(' + ') : 'No channel'} hint="SCRAPEGUARD_SLACK_WEBHOOK_URL, SCRAPEGUARD_DISCORD_WEBHOOK_URL" />
+          <StatusCard icon={KeyRound} title="API key" ok={system.apiKeyRequired} value={system.apiKeyRequired ? 'Required for writes' : 'Not set: anyone can send data'} hint="Set SCRAPEGUARD_API_KEY before exposing the server" />
+          <StatusCard icon={CalendarClock} title="Scheduler" ok={system.schedulerRunning} value={`${system.schedules} scheduled of ${system.sources} sources`} hint={`Checks every ${system.schedulerPollSeconds}s. Off per source until scheduled.`} />
+          <StatusCard icon={Plug} title="Apify" ok={system.apifyConfigured} value={system.apifyConfigured ? 'Token set' : 'Not connected'} hint="APIFY_TOKEN lets ScrapeGuard download run datasets" />
+        </div>
+      )}
+
+      {system && (
         <Card className="space-y-4">
-          <CardHeader>
-            <div>
-              <CardTitle className="flex items-center gap-2">
-                <Database className="w-4 h-4 text-cyan-400" />
-                <span>Project & Environment</span>
-              </CardTitle>
-              <CardDescription>
-                Core project identification and active data collector source.
-              </CardDescription>
+          <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+            <Database className="w-4 h-4 text-cyan-400" /> Sources
+          </h2>
+          {scrapers.length === 0 ? (
+            <p className="text-xs text-slate-500 font-mono">No sources yet. Report a first run with one of the snippets below.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs font-mono">
+                <thead>
+                  <tr className="text-slate-500 text-left border-b border-slate-800">
+                    {['Source', 'Tool', 'Status', 'Health', 'Last run', 'Schedule', 'Next run'].map((h) => (
+                      <th key={h} className="py-2 pr-4 font-medium">{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {scrapers.map((s) => {
+                    const sched = schedules[s.id];
+                    return (
+                      <tr key={s.id} className="border-b border-slate-800/60">
+                        <td className="py-2.5 pr-4 text-slate-200">{s.name}</td>
+                        <td className="py-2.5 pr-4 text-slate-400">{s.proxyNetwork}</td>
+                        <td className="py-2.5 pr-4">
+                          <Badge variant={s.status === 'healthy' ? 'success' : s.status === 'pending' ? 'default' : 'warning'}>{s.status}</Badge>
+                        </td>
+                        <td className="py-2.5 pr-4 text-slate-300">{s.healthScore}</td>
+                        <td className="py-2.5 pr-4 text-slate-400">{when(s.lastRunTime)}</td>
+                        <td className="py-2.5 pr-4 text-slate-400">
+                          {sched ? `every ${sched.interval_minutes / 60}h` : s.collectorId && s.collectorId !== 'pending' ? 'manual' : 'pushed by scraper'}
+                        </td>
+                        <td className="py-2.5 pr-4 text-slate-400">
+                          {sched ? when(sched.next_run_at) : '—'}
+                          {sched?.last_status === 'failed' && <span className="text-rose-300"> (last failed)</span>}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
-          </CardHeader>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
-            <div className="space-y-1.5">
-              <label className="text-slate-300">Project Name</label>
-              <input
-                type="text"
-                value={settings.projectName}
-                onChange={(e) => setSettings({ ...settings, projectName: e.target.value })}
-                className="w-full bg-slate-950/80 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-cyan-500"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-slate-300">Environment</label>
-              <select
-                value={settings.environment}
-                onChange={(e) => setSettings({ ...settings, environment: e.target.value as any })}
-                className="w-full bg-slate-950/80 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-cyan-500"
-              >
-                <option value="demo">Demo (WeMakeDevs Hackathon)</option>
-                <option value="staging">Staging</option>
-                <option value="production">Production</option>
-              </select>
-            </div>
-
-            <div className="space-y-1.5 sm:col-span-2">
-              <label className="text-slate-300">Data Source & Collector</label>
-              <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between text-slate-300">
-                <span className="text-white font-semibold">{settings.dataSource}</span>
-                <Badge variant="success" size="sm">
-                  Collector ID: {settings.collectorId}
-                </Badge>
-              </div>
-            </div>
-          </div>
+          )}
         </Card>
+      )}
 
-        {/* Autonomous Remediation System */}
-        <Card className="space-y-4">
-          <CardHeader>
-            <div>
-              <CardTitle className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-cyan-400" />
-                <span>Autonomous Healing & Sentinel Rules</span>
-              </CardTitle>
-              <CardDescription>
-                Configure automatic triggers, thresholds, and Scraper Studio synthesis dispatch.
-              </CardDescription>
-            </div>
-          </CardHeader>
-
-          <div className="space-y-4 text-xs font-mono">
-            {/* Auto-Healing Toggle */}
-            <div className="flex items-center justify-between p-3 rounded-lg bg-slate-950/60 border border-slate-800">
-              <div className="space-y-0.5">
-                <span className="text-white font-semibold block">Auto-Healing Engine</span>
-                <span className="text-slate-400 text-[11px]">
-                  Automatically synthesize recipe repair when schema degradation is detected.
-                </span>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.autoHealingEnabled}
-                onChange={(e) => setSettings({ ...settings, autoHealingEnabled: e.target.checked })}
-                className="w-4 h-4 rounded text-cyan-500 focus:ring-cyan-500 bg-slate-900 border-slate-700 cursor-pointer"
-              />
-            </div>
-
-            {/* Health Monitoring Toggle */}
-            <div className="flex items-center justify-between p-3 rounded-lg bg-slate-950/60 border border-slate-800">
-              <div className="space-y-0.5">
-                <span className="text-white font-semibold block">Continuous Health Sentinel</span>
-                <span className="text-slate-400 text-[11px]">
-                  Audit field completeness and null rates on every batch run.
-                </span>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.healthMonitoringEnabled}
-                onChange={(e) => setSettings({ ...settings, healthMonitoringEnabled: e.target.checked })}
-                className="w-4 h-4 rounded text-cyan-500 focus:ring-cyan-500 bg-slate-900 border-slate-700 cursor-pointer"
-              />
-            </div>
-
-            {/* Notifications Toggle */}
-            <div className="flex items-center justify-between p-3 rounded-lg bg-slate-950/60 border border-slate-800">
-              <div className="space-y-0.5">
-                <span className="text-white font-semibold block">Pipeline Alert Notifications</span>
-                <span className="text-slate-400 text-[11px]">
-                  Dispatch incident logs to Webhooks and Slack channels.
-                </span>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.notificationsEnabled}
-                onChange={(e) => setSettings({ ...settings, notificationsEnabled: e.target.checked })}
-                className="w-4 h-4 rounded text-cyan-500 focus:ring-cyan-500 bg-slate-900 border-slate-700 cursor-pointer"
-              />
-            </div>
-
-            {/* Threshold Slider */}
-            <div className="space-y-2 p-3 rounded-lg bg-slate-950/60 border border-slate-800">
-              <div className="flex items-center justify-between">
-                <span className="text-white font-semibold">Degradation Alert Threshold</span>
-                <span className="text-cyan-400 font-bold">{settings.degradationThreshold}%</span>
-              </div>
-              <input
-                type="range"
-                min="50"
-                max="99"
-                value={settings.degradationThreshold}
-                onChange={(e) => setSettings({ ...settings, degradationThreshold: Number(e.target.value) })}
-                className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-cyan-500"
-              />
-              <span className="text-[10px] text-slate-400 block">
-                If overall field extraction quality drops below {settings.degradationThreshold}%, an INCIDENT is created immediately.
-              </span>
-            </div>
-          </div>
-        </Card>
-
-        {/* Backend & API Connector */}
-        <Card className="space-y-4">
-          <CardHeader>
-            <div>
-              <CardTitle className="flex items-center gap-2">
-                <Server className="w-4 h-4 text-cyan-400" />
-                <span>Backend API & Scraper Studio Integration</span>
-              </CardTitle>
-              <CardDescription>
-                Configure the FastAPI service base URL for future live integration.
-              </CardDescription>
-            </div>
-          </CardHeader>
-
-          <div className="space-y-3 text-xs font-mono">
-            <div className="space-y-1.5">
-              <label className="text-slate-300">FastAPI Backend Service Base URL</label>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={settings.backendApiUrl}
-                  onChange={(e) => setSettings({ ...settings, backendApiUrl: e.target.value })}
-                  placeholder="http://localhost:8000"
-                  className="flex-1 bg-slate-950/80 border border-slate-800 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-cyan-500"
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="md"
-                  onClick={handleTestBackend}
-                  isLoading={isCheckingBackend}
-                  leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
-                >
-                  Test Connection
-                </Button>
-              </div>
-            </div>
-
-            {backendCheck && (
-              <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-400">Connection Mode:</span>
-                  {backendCheck.status === 'connected' ? (
-                    <Badge variant="success" size="sm">Connected to Live FastAPI</Badge>
-                  ) : (
-                    <Badge variant="info" size="sm">Demo Mock Data Mode Active</Badge>
-                  )}
-                </div>
-                <p className="text-slate-400">
-                  {backendCheck.status === 'connected'
-                    ? `Live API responding at ${backendCheck.url}`
-                    : `No live service at ${backendCheck.url}. ScrapeGuard AI is operating with full fidelity mock datasets.`}
-                </p>
-              </div>
-            )}
-
-            <div className="p-3 rounded-lg bg-slate-950/40 border border-slate-800 text-[11px] text-slate-400 space-y-1">
-              <div className="font-semibold text-slate-300">Architecture Contract:</div>
-              <p>
-                Frontend communicates via <code className="text-cyan-300">src/services/api.ts</code> with clean REST endpoints (<code className="text-slate-300">GET /api/dashboard</code>, <code className="text-slate-300">GET /api/jobs</code>, <code className="text-slate-300">GET /api/scrapers</code>, <code className="text-slate-300">GET /api/incidents</code>, <code className="text-slate-300">GET /api/healing/:id</code>).
-              </p>
-            </div>
-          </div>
-        </Card>
-      </form>
+      <Card className="space-y-4">
+        <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+          <Plug className="w-4 h-4 text-purple-400" /> Connect a scraper
+        </h2>
+        <div className="flex gap-2 flex-wrap" role="tablist">
+          {allSnippets.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              role="tab"
+              aria-selected={s.id === tab}
+              onClick={() => setTab(s.id)}
+              className={cn(
+                'px-3 py-1.5 rounded-md text-xs font-mono border transition-colors',
+                s.id === tab ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200' : 'border-slate-800 text-slate-400 hover:text-slate-200'
+              )}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
+        <div className="relative">
+          <pre className="text-[11px] leading-relaxed text-slate-300 bg-slate-950/70 border border-slate-800 rounded-lg p-4 overflow-x-auto whitespace-pre">{snippet.code}</pre>
+          <button
+            type="button"
+            aria-label="Copy snippet"
+            className="absolute top-2 right-2 text-slate-500 hover:text-cyan-300"
+            onClick={() => navigator.clipboard?.writeText(snippet.code).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); })}
+          >
+            {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+          </button>
+        </div>
+      </Card>
     </div>
   );
 };

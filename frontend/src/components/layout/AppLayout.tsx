@@ -26,14 +26,12 @@ export const AppLayout: React.FC = () => {
         <footer className="border-t border-slate-850/80 bg-slate-950 py-4 px-6 text-center text-xs text-slate-400 font-mono flex flex-col sm:flex-row items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <span className="h-2 w-2 rounded-full bg-cyan-400" />
-            <span>Built for WeMakeDevs × Bright Data &quot;Into the Scrape-Verse&quot; Hackathon</span>
+            <span>ScrapeGuard AI · one data-quality checkpoint for every scraper</span>
           </div>
           <div className="flex items-center gap-4 text-slate-400">
-            <span>Powered by Bright Data Scraper Studio</span>
+            <span>Bright Data · Apify · Scrapy · Playwright · any HTTP client</span>
             <span>•</span>
-            <span>Target: Cutshort</span>
-            <span>•</span>
-            <span className="text-slate-300">FastAPI Ready</span>
+            <span className="text-slate-300">Started at the WeMakeDevs × Bright Data hackathon</span>
           </div>
         </footer>
       </div>
