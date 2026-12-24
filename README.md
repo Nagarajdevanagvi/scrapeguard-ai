@@ -25,16 +25,20 @@ ScrapeGuard AI sits between "the scraper ran" and "someone uses that data":
    It also compares each run with the source's recent healthy runs, so it
    catches sudden changes that fixed rules miss, such as an optional field
    like `salary` dropping from 80% filled to 0%, or 270 records becoming 40.
-3. **Heals** by asking Bright Data's AI to fix the same collector in place —
-   never rebuilding it from scratch.
-4. **Verifies** the fix by re-running the same collector and re-checking the
-   contract.
+3. **Suggests the fix.** For any scraper that sends a page snapshot, it finds
+   where the broken field's values moved on the new page, using the values
+   from your last healthy run, and suggests the new selector (for example
+   `company` → `span.employer-name::text`, matched on 24 of 24 elements).
+   For Bright Data collectors it can also ask Bright Data's AI to heal the
+   collector in place.
+4. **Alerts** you on Slack or Discord once per outage, and can run collectors
+   on a schedule.
 5. **Resolves** the incident automatically the moment a run passes again, and
    keeps a full detect → heal → recover timeline.
 
-Cutshort job listings are the demo use case, but the source contract and
-backend aren't Cutshort-specific — any source that can be normalized into a
-JSON records array can be monitored the same way.
+It works with Bright Data, Apify, Scrapy, Playwright, plain Python, or
+anything that can send JSON over HTTP. Cutshort job listings were the first
+real use case; the bundled demo job board lets you try the whole loop locally.
 
 ## Proof this actually works
 
@@ -70,7 +74,25 @@ Dashboard, Scraper Health, Job Intelligence, and Incidents pages, with mock
 data as an offline fallback only. The Self-Healing Center page is currently a
 scripted interactive simulator, not wired to live incidents.
 
-## Quickstart (fresh clone)
+## Quickstart with Docker (one command)
+
+```bash
+git clone https://github.com/Nagarajdevanagvi/scrapeguard-ai.git
+cd scrapeguard-ai
+docker compose up --build
+```
+
+Dashboard at http://localhost:3000, API docs at http://localhost:8000/docs.
+Optional settings (API key, Slack/Discord, Apify) go in a `.env` file next to
+`docker-compose.yml`; see `.env.example`. Data is kept in the
+`scrapeguard-data` volume. If you host it somewhere other than localhost, set
+`VITE_API_BASE_URL` (the API address as the browser sees it) and
+`SCRAPEGUARD_CORS_ORIGINS` (the dashboard's address).
+
+Bright Data collectors need the Bright Data CLI, which logs in interactively,
+so for those the manual setup below is simpler.
+
+## Quickstart (fresh clone, no Docker)
 
 You need Python 3.11+ and Node 18+.
 
@@ -154,6 +176,25 @@ salary coverage dropped from a usual 100% to 0.0%.
 Instructions are at the top of
 [`scrapy_jobs_spider.py`](examples/integrations/scrapy_jobs_spider.py).
 
+### Fix suggestions
+
+When a field breaks, ScrapeGuard looks at a snapshot of the new page and
+searches for the values that field had in the last healthy run. Where they
+now appear becomes the suggested selector, with how many elements matched:
+
+```bash
+curl http://localhost:8000/api/incidents/<incident_id>/suggestions
+```
+
+The Self-Healing page in the dashboard shows the same thing. The Scrapy
+pipeline sends the first 2 HTML pages of every crawl automatically
+(`SCRAPEGUARD_SNAPSHOT_PAGES`, 0 to turn off); with the Python SDK, pass
+`pages=[(url, html)]` to `report()`. It works when the new page still shows
+some of the same listings as the last good run, which is usually true for
+job boards, shops and listings sites day to day. No AI model is involved, and
+nothing is changed automatically: you review the selector and update your
+scraper.
+
 ### Protecting the API
 
 Set `SCRAPEGUARD_API_KEY` on the server. Every request that changes data
@@ -214,6 +255,7 @@ docs/BRIGHT_DATA_SETUP.md  Collector create/run/heal instructions + incident
 docs/DEMO_SCRIPT.md     Narration script for the demo recording
 scripts/seed_demo.sh    Replays real evidence into a fresh local backend
 sdk/python/             `scrapeguard` Python SDK + Scrapy pipeline
+docker-compose.yml      One-command backend + dashboard
 examples/integrations/  Demo job board + Scrapy spider reporting to ScrapeGuard
 backend/tests/          pytest suite
 .github/workflows/ci.yml  CI: backend tests + frontend typecheck/build
@@ -221,9 +263,7 @@ backend/tests/          pytest suite
 
 ## Current scope
 
-This is a hackathon MVP, not the production build. Deliberately out of scope
-for now: PostgreSQL (SQLite is enough to prove the loop), auth, and
-multi-tenancy. Tests, CI, drift detection, alerts and scheduled runs were
-added after the hackathon. The plan is to keep
-building this into a real product after the hackathon — see
-[`PROJECT_STATUS.md`](PROJECT_STATUS.md) for the detailed handoff notes.
+Started at the WeMakeDevs × Bright Data hackathon and developed since into a
+self-hosted tool. Not yet included: PostgreSQL (SQLite works well for a single
+server), user accounts and multi-tenancy, and a hosted version. See
+[`PROJECT_STATUS.md`](PROJECT_STATUS.md) for detailed notes.

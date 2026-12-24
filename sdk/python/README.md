@@ -33,6 +33,15 @@ If ScrapeGuard can't be reached, `report()` logs a warning and returns `None`:
 monitoring never crashes your scraper. Use `ScrapeGuard(raise_on_error=True)`
 to fail loudly instead.
 
+### Fix suggestions
+
+Pass the HTML of a page or two and ScrapeGuard can suggest a new selector when
+a field breaks:
+
+```python
+report("naukri-jobs", jobs, pages=[(url, html)])   # up to 3 pages
+```
+
 ## Scrapy (no spider changes)
 
 ```python
@@ -42,4 +51,13 @@ SCRAPEGUARD_URL = "http://localhost:8000"
 SCRAPEGUARD_SOURCE = "naukri-jobs"   # optional, defaults to the spider name
 ```
 
-Every crawl is reported as one run when the spider closes.
+Every crawl is reported as one run when the spider closes. The first 2 HTML
+pages are sent along for fix suggestions (`SCRAPEGUARD_SNAPSHOT_PAGES = 0` to
+turn that off).
+
+## Releasing (maintainers)
+
+Bump `version` in `pyproject.toml` and `__version__` in
+`src/scrapeguard/__init__.py`, merge, then push a tag `sdk-v<version>`. The
+`release-sdk.yml` workflow builds and publishes it to PyPI using trusted
+publishing (one-time setup is described at the top of that workflow).

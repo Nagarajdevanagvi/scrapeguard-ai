@@ -14,6 +14,13 @@ Try it against the bundled demo site:
 
 The spider still "succeeds" on the redesigned page, but ScrapeGuard opens an
 incident because company and salary are suddenly empty.
+
+Then ask for the fix (the pipeline sent page snapshots automatically):
+
+    curl http://localhost:8000/api/incidents              # copy the incident id
+    curl http://localhost:8000/api/incidents/<id>/suggestions
+
+or open the Self-Healing page in the dashboard.
 """
 
 from __future__ import annotations

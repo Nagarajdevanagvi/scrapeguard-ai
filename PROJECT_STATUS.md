@@ -1,6 +1,6 @@
 # ScrapeGuard AI — Project Status & Handoff
 
-**Last updated:** 2026-12-12 (post-hackathon, Week 1 of the product roadmap)
+**Last updated:** 2026-12-24 (launch-ready release, v0.2.0)
 **Current branch:** `main` (feature work on short-lived branches)
 **Remote repository:** `https://github.com/Nagarajdevanagvi/scrapeguard-ai`
 
@@ -136,15 +136,42 @@ it's a CLI/network flakiness issue, not a sign anything is broken.
 - 94 tests (SDK tests run against the real app in-process); CI also builds
   the SDK wheel.
 
+## Launch-ready release (2026-12-24, v0.2.0)
+
+- **Fix suggestions for any scraper** (`backend/app/suggest.py`,
+  `GET /api/incidents/{id}/suggestions`): scrapers can attach up to 3 page
+  snapshots per run; the Scrapy pipeline sends the first 2 automatically.
+  When a field breaks, ScrapeGuard finds where the last healthy run's values
+  appear on the new page and suggests the selector, with match counts. On
+  the demo redesign it suggests `span.employer-name::text` (24/24) for
+  company and `article[data-pay]::attr(data-pay)` (24/24) for salary.
+  Snapshots are kept for the last 10 runs per source.
+- **Dashboard shows real data only:** Self-Healing page lists real incidents
+  with diagnosis, timeline and suggested fixes (the old simulator only
+  appears, labelled, when the backend is offline). Settings page shows real
+  server status (alerts, API key, scheduler, Apify), sources with their tool
+  and schedule, and copy-paste connection snippets. Removed hardcoded
+  placeholders from the dashboard, sidebar, header and footer ("99.2%",
+  "12.4k", "Pipeline SLA 98.7%", "12m ago", "SYSTEM HEALTHY" while degraded).
+  Field null counts are now real.
+- **Backend:** `GET /api/system` (never returns secrets), incident text no
+  longer assumes Bright Data, drift fields listed as affected,
+  `SCRAPEGUARD_CORS_ORIGINS` for hosting.
+- **Docker:** `docker compose up --build` runs backend + dashboard. CI builds
+  the images and runs a smoke test through the stack.
+- **PyPI:** `release-sdk.yml` publishes the SDK on `sdk-v*` tags with
+  trusted publishing. SDK version 0.2.0.
+- 113 tests.
+
 ## Not yet complete
 
 - **Real post-heal verification run.** Re-run collector `c_mt5vcktj27revhtp8n`
   after the approved heal and save it as the passing example, replacing the
   filtered subset. Highest-value open item.
-- Dashboard UI for schedules and alert settings (API only so far).
-- Publish the SDK to PyPI (needs a PyPI account; package builds in CI).
-- AI-suggested selector fixes for non-Bright-Data scrapers (heal currently
-  works only for Bright Data collectors).
-- PostgreSQL, user accounts, multi-tenancy, hosted deployment (Weeks 7–8).
-- Self-Healing Center page is still a scripted simulator, not wired to live
-  incidents.
+- Changing schedules and alerts from the dashboard (shown read-only; set
+  with the API and environment variables).
+- Publish the SDK to PyPI: one-time trusted-publisher setup on pypi.org,
+  then push tag `sdk-v0.2.0`.
+- Choose a license (no LICENSE file yet, so the code isn't open source in
+  the legal sense).
+- PostgreSQL, user accounts, multi-tenancy, hosted deployment.
