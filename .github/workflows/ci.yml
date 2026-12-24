@@ -40,3 +40,30 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
+
+  docker:
+    name: Docker compose smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start the stack
+        run: docker compose up --build -d
+      - name: Wait for the API
+        run: |
+          for i in $(seq 1 30); do curl -fsS http://localhost:8000/api/health && exit 0; sleep 2; done
+          docker compose logs; exit 1
+      - name: Report a bad run and see an incident open
+        run: |
+          good='{"source":"ci-smoke","tool":"ci","records":[{"title":"a","company":"A","location":"x","source_url":"https://e.test/1"},{"title":"b","company":"B","location":"x","source_url":"https://e.test/2"},{"title":"c","company":"C","location":"x","source_url":"https://e.test/3"}]}'
+          bad='{"source":"ci-smoke","tool":"ci","records":[{"title":"a","location":"x","source_url":"https://e.test/1"},{"title":"b","location":"x","source_url":"https://e.test/2"},{"title":"c","location":"x","source_url":"https://e.test/3"}]}'
+          curl -fsS -X POST localhost:8000/api/ingest -H 'Content-Type: application/json' -d "$good" | grep -q '"status":"healthy"'
+          curl -fsS -X POST localhost:8000/api/ingest -H 'Content-Type: application/json' -d "$bad" | grep -q '"status":"degraded"'
+          curl -fsS localhost:8000/api/incidents | grep -q '"severity"'
+      - name: Dashboard is served, including app routes
+        run: |
+          curl -fsS http://localhost:3000/ | grep -q '<div id="root">'
+          curl -fsS http://localhost:3000/self-healing | grep -q '<div id="root">'
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs
+      - run: docker compose down -v

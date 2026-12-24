@@ -1,0 +1,39 @@
+# One-command ScrapeGuard AI:
+#   docker compose up --build
+# Dashboard: http://localhost:3000   API: http://localhost:8000/docs
+#
+# Optional settings are read from a .env file next to this one (see .env.example).
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        WITH_BRIGHTDATA_CLI: ${WITH_BRIGHTDATA_CLI:-false}
+    ports:
+      - "8000:8000"
+    volumes:
+      - scrapeguard-data:/data
+    environment:
+      SCRAPEGUARD_API_KEY: ${SCRAPEGUARD_API_KEY:-}
+      SCRAPEGUARD_SLACK_WEBHOOK_URL: ${SCRAPEGUARD_SLACK_WEBHOOK_URL:-}
+      SCRAPEGUARD_DISCORD_WEBHOOK_URL: ${SCRAPEGUARD_DISCORD_WEBHOOK_URL:-}
+      SCRAPEGUARD_SCHEDULER: ${SCRAPEGUARD_SCHEDULER:-on}
+      SCRAPEGUARD_CORS_ORIGINS: ${SCRAPEGUARD_CORS_ORIGINS:-http://localhost:3000}
+      APIFY_TOKEN: ${APIFY_TOKEN:-}
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  scrapeguard-data:
