@@ -55,6 +55,10 @@ Every crawl is reported as one run when the spider closes. The first 2 HTML
 pages are sent along for fix suggestions (`SCRAPEGUARD_SNAPSHOT_PAGES = 0` to
 turn that off).
 
+## License
+
+MIT
+
 ## Releasing (maintainers)
 
 Bump `version` in `pyproject.toml` and `__version__` in

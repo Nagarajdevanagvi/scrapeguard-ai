@@ -27,6 +27,7 @@ import {
   mockSettings,
   mockHealingSession,
 } from '../data/mockData';
+import { authHeaders, checkAuth } from './auth';
 
 const BASE_URL = (import.meta as any).env?.VITE_API_BASE_URL || 'http://localhost:8000';
 
@@ -37,7 +38,8 @@ let currentJobs = [...mockJobs];
 let activeHealingSession = { ...mockHealingSession };
 
 async function getLive<T>(path: string): Promise<T> {
-  const response = await fetch(`${BASE_URL}${path}`, { signal: AbortSignal.timeout(3000) });
+  const response = await fetch(`${BASE_URL}${path}`, { headers: authHeaders(), signal: AbortSignal.timeout(3000) });
+  checkAuth(response);
   if (!response.ok) throw new Error(`API request failed: ${response.status}`);
   return response.json() as Promise<T>;
 }
