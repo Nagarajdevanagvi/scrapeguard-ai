@@ -8,6 +8,7 @@ settings.py:
     SCRAPEGUARD_SOURCE = "naukri-jobs"     # optional, defaults to the spider name
     SCRAPEGUARD_REQUIRED_FIELDS = ["title", "company", "location", "source_url"]  # optional
     SCRAPEGUARD_MIN_RECORDS = 10           # optional
+    SCRAPEGUARD_SNAPSHOT_PAGES = 2         # HTML pages kept for fix suggestions (0 = off)
 
 Items pass through untouched. When the spider closes, all collected items are
 sent as one run. This module does not import Scrapy, so it is safe to import
@@ -28,6 +29,7 @@ class ScrapeGuardPipeline:
         source: Optional[str] = None,
         required_fields: Optional[list[str]] = None,
         min_records: Optional[int] = None,
+        snapshot_pages: int = 2,
     ) -> None:
         self.client = client
         self.source = source
@@ -36,6 +38,8 @@ class ScrapeGuardPipeline:
         self.items: list[dict[str, Any]] = []
         self.last_report: Optional[Report] = None
         self.crawler: Any = None
+        self.snapshot_pages = snapshot_pages
+        self.pages: list[dict[str, Any]] = []
 
     @classmethod
     def from_crawler(cls, crawler: Any) -> "ScrapeGuardPipeline":
@@ -45,9 +49,22 @@ class ScrapeGuardPipeline:
             source=settings.get("SCRAPEGUARD_SOURCE"),
             required_fields=settings.getlist("SCRAPEGUARD_REQUIRED_FIELDS") or None,
             min_records=settings.getint("SCRAPEGUARD_MIN_RECORDS") or None,
+            snapshot_pages=settings.getint("SCRAPEGUARD_SNAPSHOT_PAGES", 2),
         )
         pipeline.crawler = crawler
+        if pipeline.snapshot_pages and getattr(crawler, "signals", None) is not None:
+            from scrapy import signals  # only imported when running inside Scrapy
+
+            crawler.signals.connect(pipeline.response_received, signal=signals.response_received)
         return pipeline
+
+    def response_received(self, response: Any, **_: Any) -> None:
+        """Keep the first few HTML pages of the crawl for selector suggestions."""
+        if len(self.pages) >= self.snapshot_pages:
+            return
+        content_type = response.headers.get(b"Content-Type", b"").decode("latin-1").lower()
+        if "html" in content_type and hasattr(response, "text"):
+            self.pages.append({"url": response.url, "html": response.text})
 
     def _spider(self, spider: Any) -> Any:
         # Newer Scrapy versions call pipeline methods without the spider argument.
@@ -55,6 +72,7 @@ class ScrapeGuardPipeline:
 
     def open_spider(self, spider: Any = None) -> None:
         self.items = []
+        self.pages = []
 
     def process_item(self, item: Any, spider: Any = None) -> Any:
         self.items.append(to_plain(item))
@@ -64,5 +82,6 @@ class ScrapeGuardPipeline:
         # The client logs the outcome ("healthy" / "degraded: <issues>") itself.
         source = self.source or getattr(self._spider(spider), "name", None) or "scrapy"
         self.last_report = self.client.report(
-            source, self.items, tool="scrapy", required_fields=self.required_fields, min_records=self.min_records
+            source, self.items, tool="scrapy", required_fields=self.required_fields,
+            min_records=self.min_records, pages=self.pages,
         )
