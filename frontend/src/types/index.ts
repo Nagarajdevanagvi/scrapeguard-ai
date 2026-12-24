@@ -244,6 +244,7 @@ export interface SystemStatus {
   version: string;
   alerts: Record<string, boolean>;
   apiKeyRequired: boolean;
+  readsProtected: boolean;
   schedulerRunning: boolean;
   schedulerPollSeconds: number;
   apifyConfigured: boolean;

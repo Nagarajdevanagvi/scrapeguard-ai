@@ -163,6 +163,16 @@ it's a CLI/network flakiness issue, not a sign anything is broken.
   trusted publishing. SDK version 0.2.0.
 - 113 tests.
 
+## License and read protection (2026-12-24)
+
+- MIT license (`LICENSE`, also shipped in the SDK package).
+- `SCRAPEGUARD_PROTECT_READS=true` makes every request except `/api/health`
+  need the API key; fails closed (503) if no key is set. The dashboard shows
+  an access-key screen on 401 and keeps the key in that browser.
+- Fixed middleware order so 401/503 replies carry CORS headers (otherwise the
+  browser hides them and the dashboard can't react).
+- "Use responsibly" note in the README.
+
 ## Not yet complete
 
 - **Real post-heal verification run.** Re-run collector `c_mt5vcktj27revhtp8n`
@@ -172,6 +182,4 @@ it's a CLI/network flakiness issue, not a sign anything is broken.
   with the API and environment variables).
 - Publish the SDK to PyPI: one-time trusted-publisher setup on pypi.org,
   then push tag `sdk-v0.2.0`.
-- Choose a license (no LICENSE file yet, so the code isn't open source in
-  the legal sense).
 - PostgreSQL, user accounts, multi-tenancy, hosted deployment.

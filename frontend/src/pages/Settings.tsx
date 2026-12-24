@@ -115,7 +115,7 @@ export const Settings: React.FC = () => {
       {system && (
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
           <StatusCard icon={Bell} title="Alerts" ok={channels.length > 0} value={channels.length ? channels.join(' + ') : 'No channel'} hint="SCRAPEGUARD_SLACK_WEBHOOK_URL, SCRAPEGUARD_DISCORD_WEBHOOK_URL" />
-          <StatusCard icon={KeyRound} title="API key" ok={system.apiKeyRequired} value={system.apiKeyRequired ? 'Required for writes' : 'Not set: anyone can send data'} hint="Set SCRAPEGUARD_API_KEY before exposing the server" />
+          <StatusCard icon={KeyRound} title="API key" ok={system.apiKeyRequired} value={!system.apiKeyRequired ? 'Not set: anyone can send data' : system.readsProtected ? 'Required for reads and writes' : 'Required for writes; reads are open'} hint="Public server: set SCRAPEGUARD_API_KEY and SCRAPEGUARD_PROTECT_READS=true" />
           <StatusCard icon={CalendarClock} title="Scheduler" ok={system.schedulerRunning} value={`${system.schedules} scheduled of ${system.sources} sources`} hint={`Checks every ${system.schedulerPollSeconds}s. Off per source until scheduled.`} />
           <StatusCard icon={Plug} title="Apify" ok={system.apifyConfigured} value={system.apifyConfigured ? 'Token set' : 'Not connected'} hint="APIFY_TOKEN lets ScrapeGuard download run datasets" />
         </div>

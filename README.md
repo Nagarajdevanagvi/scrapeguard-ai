@@ -1,6 +1,6 @@
 # ScrapeGuard AI
 
-[![CI](https://github.com/Nagarajdevanagvi/scrapeguard-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/Nagarajdevanagvi/scrapeguard-ai/actions/workflows/ci.yml)
+[![CI](https://github.com/Nagarajdevanagvi/scrapeguard-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/Nagarajdevanagvi/scrapeguard-ai/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **One data-quality checkpoint for all your scrapers**, whichever tool or
 provider they use: Bright Data, Apify, Scrapy, Playwright or plain Python. It
@@ -200,8 +200,12 @@ scraper.
 Set `SCRAPEGUARD_API_KEY` on the server. Every request that changes data
 (sending results, creating sources, scheduling, healing) must then send it in
 the `X-ScrapeGuard-Key` header; the SDK reads it from `SCRAPEGUARD_API_KEY`.
-Read-only requests stay open, so the dashboard keeps working. Full user
-accounts are on the roadmap.
+
+**On any server other people can reach, also set
+`SCRAPEGUARD_PROTECT_READS=true`.** Otherwise anyone with the address can read
+your scraped data, incidents and page snapshots. With it on, every request
+except `/api/health` needs the key, and the dashboard asks for it once and
+keeps it in that browser. Full user accounts are on the roadmap.
 
 ## Alerts and scheduled runs
 
@@ -228,6 +232,17 @@ curl -X DELETE http://localhost:8000/api/sources/<source_id>/schedule
 
 The first run happens one interval after you turn it on. Scheduled runs need
 the Bright Data CLI to be logged in on the machine running the backend.
+
+## Use responsibly
+
+ScrapeGuard checks data; it does not scrape. You are responsible for how your
+scrapers collect data: respect each site's terms of service and robots.txt,
+and the data-protection laws that apply to you and the people in the data.
+
+## License
+
+[MIT](LICENSE) © 2026 Nagaraj Totappa Devanagavi and ScrapeGuard AI
+contributors.
 
 ## Running the tests
 

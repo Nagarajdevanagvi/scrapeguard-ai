@@ -169,3 +169,36 @@ class TestHonestIncidentText:
         report(client, source="nulls", records=records_missing_company(10, 4))
         company = next(f for f in client.get("/api/dashboard").json()["fieldQualities"] if f["key"] == "company")
         assert (company["nullCount"], company["totalRecords"]) == (4, 10)
+
+
+class TestReadProtection:
+    @pytest.fixture(autouse=True)
+    def protected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SCRAPEGUARD_API_KEY", "s3cret")
+        monkeypatch.setenv("SCRAPEGUARD_PROTECT_READS", "true")
+
+    def test_reads_need_the_key(self, client: TestClient) -> None:
+        for path in ("/api/dashboard", "/api/incidents", "/api/jobs", "/api/scrapers", "/api/system", "/api/sources"):
+            assert client.get(path).status_code == 401, path
+
+    def test_reads_work_with_the_key(self, client: TestClient) -> None:
+        body = client.get("/api/system", headers={"X-ScrapeGuard-Key": "s3cret"}).json()
+        assert body["readsProtected"] is True
+
+    def test_health_stays_open_for_load_balancers(self, client: TestClient) -> None:
+        assert client.get("/api/health").status_code == 200
+
+    def test_browser_preflight_is_not_blocked(self, client: TestClient) -> None:
+        response = client.options("/api/dashboard", headers={"Origin": "http://localhost:3000", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "x-scrapeguard-key"})
+        assert response.status_code == 200
+
+    def test_fails_closed_without_a_key(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("SCRAPEGUARD_API_KEY")
+        response = client.get("/api/jobs")
+        assert response.status_code == 503
+        assert "SCRAPEGUARD_API_KEY" in response.json()["detail"]
+
+    def test_refusals_carry_cors_headers_so_the_dashboard_can_read_them(self, client: TestClient) -> None:
+        response = client.get("/api/dashboard", headers={"Origin": "http://localhost:3000"})
+        assert response.status_code == 401
+        assert response.headers.get("access-control-allow-origin") == "http://localhost:3000"

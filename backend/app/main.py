@@ -307,25 +307,45 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="ScrapeGuard AI API", version="0.2.0", lifespan=lifespan)
 # Dashboard origins allowed to call the API (comma-separated), e.g. https://scrapeguard.example.com
 CORS_ORIGINS = [origin.strip() for origin in os.getenv("SCRAPEGUARD_CORS_ORIGINS", "http://localhost:3000").split(",") if origin.strip()]
-app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 
 API_KEY_HEADER = "X-ScrapeGuard-Key"
 READ_ONLY_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+ALWAYS_OPEN_PATHS = {"/api/health"}  # for load balancers and container health checks
+
+
+def reads_protected() -> bool:
+    return os.getenv("SCRAPEGUARD_PROTECT_READS", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 @app.middleware("http")
 async def require_api_key(request: Request, call_next: Any) -> Any:
     """When SCRAPEGUARD_API_KEY is set, every request that changes data must send it.
 
-    Reads stay open so the dashboard keeps working. Without the env var (local
-    development, the demo) nothing is required.
+    With SCRAPEGUARD_PROTECT_READS=true, reads need it too: use that on any server
+    other people can reach, or they can read all your scraped data. The dashboard
+    then asks for the key once and keeps it in the browser. Without either env var
+    (local development, the demo) nothing is required.
     """
+    path = request.url.path
+    if not path.startswith("/api/") or path in ALWAYS_OPEN_PATHS or request.method == "OPTIONS":
+        return await call_next(request)
     expected = os.getenv("SCRAPEGUARD_API_KEY", "").strip()
-    if expected and request.method not in READ_ONLY_METHODS and request.url.path.startswith("/api/"):
+    is_read = request.method in READ_ONLY_METHODS
+    if reads_protected() and not expected:
+        # Fail closed: protection was asked for but there is no key to check against.
+        return JSONResponse({"detail": "SCRAPEGUARD_PROTECT_READS is on but SCRAPEGUARD_API_KEY is not set"}, status_code=503)
+    if expected and (not is_read or reads_protected()):
         given = request.headers.get(API_KEY_HEADER, "")
         if not secrets.compare_digest(given.encode(), expected.encode()):
             return JSONResponse({"detail": f"Missing or wrong {API_KEY_HEADER} header"}, status_code=401)
     return await call_next(request)
+
+
+# Added after the key check so it wraps it: refusals (401/503) still carry CORS
+# headers, otherwise the browser hides them and the dashboard can't ask for a key.
+app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 
 
 @app.get("/api/health")
@@ -976,6 +996,7 @@ def system_status() -> dict[str, Any]:
         "version": app.version,
         "alerts": {name: name in notify.configured_channels() for name in notify.CHANNELS},
         "apiKeyRequired": bool(os.getenv("SCRAPEGUARD_API_KEY", "").strip()),
+        "readsProtected": reads_protected(),
         "schedulerRunning": os.getenv("SCRAPEGUARD_SCHEDULER", "on").lower() != "off",
         "schedulerPollSeconds": SCHEDULER_POLL_SECONDS,
         "apifyConfigured": bool(os.getenv("APIFY_TOKEN", "").strip()),
